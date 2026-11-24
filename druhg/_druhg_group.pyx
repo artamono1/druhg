@@ -15,9 +15,117 @@ cimport numpy as np
 import logging
 
 cdef np.double_t _group_PRECISION = 0.0000001
+cdef int _variant = 0  # 0 recip, 1 weighted recip, 2 weighted connections
+cdef int _height_variant = 0  # 0 area, 1 cluster, 2 shell, 3 edges, 4 shell_plus
+cdef int _l_variant = 0  # 0 use L1, 1 use L2 in the L1 slot
 
 cdef set_precision(np.double_t prec):
     _group_PRECISION = prec
+
+def set_reciprocal_variant(name):
+    """Choose which saved sum ``will_cluster`` reads.
+
+    ``sum_reciprocals`` adds ``1/v`` when either side clusterizes.
+    ``sum_weighted_reciprocals`` adds ``N_side / (N v)`` for each
+    clusterizing side, with ``N`` the whole connection.
+    Both test ``L_1 sum >= L N_1 D / N_2``.
+
+    ``sum_weighted_connections`` adds ``N_side v / N`` for each
+    clusterizing side and tests
+    ``L_1 sum(n_i d_i / N_i) >= L N_1 D / N_2``.
+    """
+    global _variant
+    if name == 'sum_reciprocals':
+        _variant = 0
+    elif name == 'sum_weighted_reciprocals':
+        _variant = 1
+    elif name == 'sum_weighted_connections':
+        _variant = 2
+    elif name == 'sum_product_reciprocals':
+        _variant = 3
+    else:
+        raise ValueError(name)
+
+def get_reciprocal_variant():
+    if _variant == 1:
+        return 'sum_weighted_reciprocals'
+    if _variant == 2:
+        return 'sum_weighted_connections'
+    if _variant == 3:
+        return 'sum_product_reciprocals'
+    return 'sum_reciprocals'
+
+def set_height_variant(name):
+    """Choose which path sum stands in for L.
+
+    ``area`` is the path sum of every point up to this node.
+    ``cluster`` is that sum restricted to points inside the cluster.
+    ``shell`` is ``area - cluster``.
+    ``shell_plus`` is ``area + size`` on each side.
+    ``edges`` keeps the link count, for comparison.
+
+    ``edges`` in ``new_form`` / ``old_shells`` becomes this side's value.
+    ``edges + oedges`` becomes the sum of both sides.
+    """
+    global _height_variant
+    if name == 'edges':
+        _height_variant = 0
+    elif name == 'area':
+        _height_variant = 1
+    elif name == 'cluster':
+        _height_variant = 2
+    elif name == 'shell':
+        _height_variant = 3
+    elif name == 'shell_plus':
+        _height_variant = 4
+    elif name == 'uniq_shell':
+        _height_variant = 5
+    elif name == 'uniq_shell_plus':
+        _height_variant = 6
+    elif name == 'none':
+        _height_variant = 7
+    elif name == 'uniq_edges':
+        _height_variant = 8
+    else:
+        raise ValueError(name)
+
+def get_height_variant():
+    if _height_variant == 1:
+        return 'area'
+    if _height_variant == 2:
+        return 'cluster'
+    if _height_variant == 3:
+        return 'shell'
+    if _height_variant == 4:
+        return 'shell_plus'
+    if _height_variant == 5:
+        return 'uniq_shell'
+    if _height_variant == 6:
+        return 'uniq_shell_plus'
+    if _height_variant == 7:
+        return 'none'
+    if _height_variant == 8: # the best
+        return 'uniq_edges'
+    return 'edges'
+
+def set_l_variant(name):
+    """Choose which side fills the L1 slot in ``new_form`` / ``old_shells``.
+
+    ``L1`` is this side. ``L2`` is the other side.
+    ``L`` stays ``L1 + L2`` either way.
+    """
+    global _l_variant
+    if name == 'L1':
+        _l_variant = 0
+    elif name == 'L2':
+        _l_variant = 1
+    else:
+        raise ValueError(name)
+
+def get_l_variant():
+    if _l_variant:
+        return 'L2'
+    return 'L1'
 
 def allocate_buffer_clusters(np.intp_t num_points):
     return np.empty((num_points - 1), dtype=np.intp)
@@ -38,27 +146,83 @@ cdef class Group:
                                  np.double_t border,
                                  np.intp_t osize, np.intp_t oedges, GroupNode* onode):
         cdef np.intp_t is_cluster
+        cdef np.double_t variant, new_form, old_shells, L1, L2, L, L_side
         assert (edges > 0 and (oedges > 0 or (oedges == 0 and osize == 1)))
 
         if border <= 0:
             return edges
 
-        # The edge has two sets of points. Iterate over points to get their link(cluster).
-        # Double cluster merge: uniq_edges != #clusters
-        new_form = border * osize * node.sum_reciprocals * edges
-        old_shells = 1. * (edges + oedges) * size
-        is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
+        # L_1 is this side. L is both sides. A point contributes height 0.
+
+        if _height_variant == 1:
+            L1 = <np.double_t>node.area_height
+            L2 = <np.double_t>onode.area_height
+        elif _height_variant == 2:
+            L1 = <np.double_t>node.cluster_height
+            L2 = <np.double_t>onode.cluster_height
+        elif _height_variant == 3:
+            L1 = <np.double_t>(node.area_height - node.cluster_height)
+            L2 = <np.double_t>(onode.area_height - onode.cluster_height)
+        elif _height_variant == 4:
+            L1 = <np.double_t>node.area_height + size
+            L2 = <np.double_t>onode.area_height + osize
+        elif _height_variant == 5:
+            L1 = <np.double_t>node.cum_clustering
+            L2 = <np.double_t>onode.cum_clustering
+        elif _height_variant == 6:
+            L1 = <np.double_t>node.cum_clustering + edges
+            L2 = <np.double_t>onode.cum_clustering + oedges
+        elif _height_variant == 7:
+            L1 = <np.double_t>1
+            L2 = <np.double_t>0
+        elif _height_variant == 8: # the best
+            L1 = <np.double_t>border*edges -  node.sum_uniqs
+            L2 = <np.double_t>border*oedges - onode.sum_uniqs
+        else:
+            L1 = <np.double_t>edges
+            L2 = <np.double_t>oedges
+
+        L = L1 + L2
+        # The L1 slot is this side, unless set_l_variant('L2') fills it from the other side.
+        L_side = L2 if _l_variant else L1
+
+        if _variant == 3:
+            variant = node.sum_product_reciprocals
+            new_form = border / osize * L * variant
+            old_shells = 1. * size * L_side
+            is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
+        elif _variant == 2:
+            # L_side * sum(n_i d_i / N_i) >= L * N_1 * D / N_2
+            variant = node.sum_weighted_connections
+            new_form = 1. * L_side * border * size
+            old_shells = 1. * variant * L * osize
+            is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
+        elif _variant == 1:
+            variant = node.sum_weighted_reciprocals # the best
+            new_form = border * osize * L_side * variant
+            old_shells = 1. * size * L
+            is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
+        else:
+            variant = node.sum_reciprocals
+            new_form = border * osize * L_side * variant
+            old_shells = 1. * size * L
+            is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
+
 
         logger = logging.getLogger(__package__)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                '%.2f is_cluster %.2f %s %.1f > %.1f sum 1/di %.2f clusters %s SSS %s vs oclusters %s oSSS %s',
+                '%.2f is_cluster %.2f %s %.1f ? %.1f sum %.2f clusters %s SSS %s vs oclusters %s oSSS %s; H %s %s h %s %s uH %s %s L1 %.1f L2 %.1f side %.1f',
                 border,
                 new_form / (old_shells + _group_PRECISION),
-                abs(new_form) + _group_PRECISION >= abs(old_shells),
+                is_cluster < 0,
                 new_form, old_shells,
-                node.sum_reciprocals,
+                variant,
                 edges, size, oedges, osize,
+                node.area_height, onode.area_height,
+                node.cluster_height, onode.cluster_height,
+                node.cum_clustering, onode.cum_clustering,
+                L1, L2, L_side
             )
 
         return is_cluster  # negative if clustered
@@ -70,7 +234,8 @@ cdef class Group:
         # clustering => edges_and_clustering are negative
         # this is parent node, it is always positive # of clusters
 
-        cdef np.intp_t res
+        cdef np.intp_t res, area_x, area_y
+        cdef np.double_t n_whole, weighted_x, weighted_y
 
         res = (0 if edges_and_clustering < 0 else edges_and_clustering) \
             + (0 if oedges_and_clustering < 0 else oedges_and_clustering) \
@@ -84,4 +249,72 @@ cdef class Group:
                              + (0 if oedges_and_clustering < 0 else onode.sum_reciprocals) \
                              + ((1. / v) if same_parent_points != 0 else 0)
 
+        node.cum_clustering = (0 if edges_and_clustering < 0 else node.cum_clustering + edges_and_clustering) \
+                            + (0 if oedges_and_clustering < 0 else onode.cum_clustering + oedges_and_clustering) \
+                            + (1 if (edges_and_clustering < 0 or oedges_and_clustering < 0) else 0)
+
+        node.sum_uniqs = (0 if edges_and_clustering < 0 else node.sum_uniqs) \
+                            + (0 if oedges_and_clustering < 0 else onode.sum_uniqs) \
+                            + (v if (edges_and_clustering < 0 or oedges_and_clustering < 0) else 0)
+
+        # Path sum of every point up to this node: each side's paths, plus one
+        # step for each of its points. An absorbed side is rebased the same way.
+        # A side that does not join keeps the path sum already stored under it.
+        area_x = node.area_height
+        area_y = onode.area_height
+        node.cluster_height = ((area_x) if edges_and_clustering < 0 else node.cluster_height) \
+                             + ((area_y) if oedges_and_clustering < 0 else onode.cluster_height)
+        # print('cluster_height %s = %s %s %s + %s %s %S', node.cluster_height,
+        #     area_x, edges_and_clustering < 0, node.cluster_height,
+        #     area_y, oedges_and_clustering < 0, onode.cluster_height,
+        #     )
+        node.area_height = area_x + area_y + size + osize
+
+        # N_side / (N v) for each side that clusterizes. N is the whole connection.
+        # A side that does not clusterize keeps the sum it already stored.
+        n_whole = <np.double_t>(size + osize)
+        if edges_and_clustering < 0:
+            weighted_x = size / (v * n_whole) if v != 0. else 0.
+        else:
+            weighted_x = node.sum_weighted_reciprocals
+        if oedges_and_clustering < 0:
+            weighted_y = osize / (v * n_whole) if v != 0. else 0.
+        else:
+            weighted_y = onode.sum_weighted_reciprocals
+        node.sum_weighted_reciprocals = weighted_x + weighted_y
+
+        # n_i * d_i / N for each side that clusterizes. N is the whole connection.
+        # A side that does not clusterize keeps the sum it already stored.
+        if edges_and_clustering < 0:
+            weighted_x = size * v / n_whole if v != 0. else 0.
+        else:
+            weighted_x = node.sum_weighted_connections
+        if oedges_and_clustering < 0:
+            weighted_y = osize * v / n_whole if v != 0. else 0.
+        else:
+            weighted_y = onode.sum_weighted_connections
+        node.sum_weighted_connections = weighted_x + weighted_y
+
+        if edges_and_clustering < 0:
+            weighted_x = size * n_whole / v if v != 0. else 0.
+        else:
+            weighted_x = node.sum_product_reciprocals
+        if oedges_and_clustering < 0:
+            weighted_y = osize * n_whole / v if v != 0. else 0.
+        else:
+            weighted_y = onode.sum_product_reciprocals
+        node.sum_product_reciprocals = weighted_x + weighted_y
+
         return res
+
+def debug_aggregate_heights(np.intp_t size, np.intp_t edges, np.intp_t area, np.intp_t cluster,
+                            np.intp_t osize, np.intp_t oedges, np.intp_t oarea, np.intp_t ocluster):
+    """Return ``(area_height, cluster_height)`` after one ``Group.aggregate``.
+
+    ``edges < 0`` means that side clusterized. A fresh pair is ``(2, 2)``.
+    """
+    cdef GroupNode node, onode
+    node = GroupNode(0, area, cluster, 0, 0, 0)
+    onode = GroupNode(0, oarea, ocluster, 0, 0, 0)
+    Group.aggregate(size, edges, &node, 1., osize, oedges, &onode)
+    return node.area_height, node.cluster_height

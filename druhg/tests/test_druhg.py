@@ -19,13 +19,33 @@ from mpl_toolkits.mplot3d import Axes3D
 import sklearn.datasets as datasets
 from sklearn.metrics import adjusted_rand_score
 
+from druhg._druhg_group import set_reciprocal_variant, set_height_variant, set_l_variant
+# set_reciprocal_variant('sum_reciprocals')
+set_reciprocal_variant('sum_weighted_reciprocals')
+# set_reciprocal_variant('sum_weighted_connections')
+# set_reciprocal_variant('sum_product_reciprocals')
+
+# set_height_variant('edges')
+# set_height_variant('area')
+# set_height_variant('cluster')
+# set_height_variant('shell')
+# set_height_variant('shell_plus')
+# set_height_variant('uniq_shell')
+# set_height_variant('uniq_shell_plus')
+# set_height_variant('uniq_edges')
+set_height_variant('none')
+
+set_l_variant('L1')
+# set_l_variant('L2')
+
+
 moons, _ = datasets.make_moons(n_samples=50, noise=0.05)
 blobs, _ = datasets.make_blobs(n_samples=50, centers=[(-0.75, 2.25), (1.0, 2.0)], cluster_std=0.25)
 # X = np.vstack([moons, blobs])
 
 _plot_graph = 1
 _test_extra_visualisation = 1
-_not_fail_all = True
+_not_fail_all = False
 
 def test_Buffer(filename=None):
     print(Buffer.__members__)

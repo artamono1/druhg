@@ -16,6 +16,13 @@ cdef set_precision(np.double_t prec)
 
 cdef struct GroupNode:
     np.double_t sum_reciprocals  # 1 / di sum per linked
+    np.double_t sum_uniqs # di sum per linked
+    np.double_t cum_clustering # H - h per linked
+    np.intp_t area_height  #
+    np.intp_t cluster_height  #
+    np.double_t sum_weighted_reciprocals  # ni / di Ni sum per linked
+    np.double_t sum_weighted_connections  # ni di / Ni sum per linked
+    np.double_t sum_product_reciprocals   # ni Ni / di sum per linked
 
 cdef class Group:
     cdef:
