@@ -26,6 +26,22 @@ from ._druhg_group cimport Group
 from ._druhg_group cimport GroupNode
 from ._druhg_group cimport set_precision
 
+# A lone point has no edges of its own. When this is on, that point counts
+# as one edge in the other side's cluster test (``_y_is_cluster = 1``).
+cdef int _outlier_affects = 1
+
+def set_outlier_affects(enabled):
+    """Count a lone point as one edge when the other side is tested.
+
+    On: ``_y_is_cluster = 1``. Off: ``_y_is_cluster = 0``.
+    A real group overwrites this in the ``y_size != 1`` branch.
+    """
+    global _outlier_affects
+    _outlier_affects = 1 if enabled else 0
+
+def get_outlier_affects():
+    return bool(_outlier_affects)
+
 def allocate_buffer_labels(np.intp_t size):
     return np.empty(size, dtype=np.intp)
 
@@ -98,7 +114,7 @@ cdef class Clusterizer:
             np.double_t v, pair_sum, pair_conn, pair_prod, limit = 0.
 
         data_dict = {}
-        outlier = GroupNode(0, 0, 0, 0, 0, 0, 0, 0)  # stub, values are ignored
+        outlier = GroupNode(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)  # stub, values are ignored
 
         logger = logging.getLogger(__package__)
 
@@ -124,11 +140,19 @@ cdef class Clusterizer:
                 # Reciprocal: each side adds 1/(2v), so both sums are 1/v.
                 # Connections: each side adds n*d/N = v/2, so the sum is v.
                 # Product: each side adds n*N/d = 2/v, so the sum is 4/v.
+                # ni^2: each side adds 1^2, so the sum is 2.
+                # ni^2 * d: each side adds v, so the sum is 2v.
                 pair_sum = 1. / v if v != 0. else 0.
-                pair_weighted_sum = 1. / (v *(y_size + 1)) if v != 0. else 0.
+                pair_weighted_sum = 1.*(y_size + 1) / (v *(y_size + 1)) if v != 0. else 0.
+                pair_weighted_sum2 = 1.*(y_size + 1) / (1. *(y_size + 1)) if v != 0. else 0.
                 pair_conn = v
                 pair_prod = 4. / v if v != 0. else 0.
-                data_dict[p] = GroupNode(pair_sum, v, 1, y_size + 1, 0, pair_sum, pair_conn, pair_prod)
+                pair_ni_sq = 1.+y_size
+                pair_ni_sq_di = v * (1.+y_size)
+                data_dict[p] = GroupNode(pair_sum, (y_size+1)*pair_sum, v, 1, y_size + 1, 0, pair_sum,
+                    pair_conn, pair_prod, \
+                    pair_weighted_sum, pair_weighted_sum2, (y_size + 1)*pair_sum, y_size + 1,
+                    pair_ni_sq, pair_ni_sq_di)
 
         logger.info('Labeling: %s nodes allocated', len(data_dict))
 
@@ -164,6 +188,9 @@ cdef class Clusterizer:
             x_is_cluster = self.ret_clusters[i]
 
             _y_is_cluster = 0  # outlier has no edges
+            if _outlier_affects:
+                _y_is_cluster = 1  # outlier affects
+
             y_is_cluster = -1  # outlier auto-clusterize
             if y_size == 1:
                 y_node = outlier  # stub, values are ignored

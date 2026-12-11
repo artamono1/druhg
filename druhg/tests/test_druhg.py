@@ -20,10 +20,19 @@ import sklearn.datasets as datasets
 from sklearn.metrics import adjusted_rand_score
 
 from druhg._druhg_group import set_reciprocal_variant, set_height_variant, set_l_variant
+from druhg._druhg_label import set_outlier_affects
+
 # set_reciprocal_variant('sum_reciprocals')
-set_reciprocal_variant('sum_weighted_reciprocals')
+# set_reciprocal_variant('sum_reciprocals2')
+# set_reciprocal_variant('sum_weighted_reciprocals') # the best
 # set_reciprocal_variant('sum_weighted_connections')
 # set_reciprocal_variant('sum_product_reciprocals')
+# set_reciprocal_variant('sum_weighted_reciprocal_area_dis')
+# set_reciprocal_variant('sum_weighted_reciprocal_area')
+# set_reciprocal_variant('sum_weighted_height_dis')
+# set_reciprocal_variant('sum_weighted_height')
+# set_reciprocal_variant('sum_ni_sq')
+set_reciprocal_variant('sum_ni_sq_di')
 
 # set_height_variant('edges')
 # set_height_variant('area')
@@ -32,11 +41,17 @@ set_reciprocal_variant('sum_weighted_reciprocals')
 # set_height_variant('shell_plus')
 # set_height_variant('uniq_shell')
 # set_height_variant('uniq_shell_plus')
-# set_height_variant('uniq_edges')
-set_height_variant('none')
+set_height_variant('uniq_edges') # the best
+# set_height_variant('none')
 
-set_l_variant('L1')
-# set_l_variant('L2')
+# set_l_variant('L1')
+# set_l_variant('add_border')
+set_l_variant('one_border')
+# set_l_variant('two_border')
+# set_l_variant('Flip')
+
+# set_outlier_affects(True)
+set_outlier_affects(False)
 
 
 moons, _ = datasets.make_moons(n_samples=50, noise=0.05)
@@ -1239,4 +1254,82 @@ def test_zero_distances(filename=None):
 
     assert (n_clusters == 4)
     assert (np.count_nonzero(labels == -1) == 5)
+    assert _not_fail_all
+
+
+def _ursa_chart(ra_deg, dec_deg):
+    # Azimuthal equidistant chart about the north celestial pole.
+    # Radius is angular distance from the pole, so the dippers keep their sky shape.
+    radius = 90.0 - dec_deg
+    theta = np.deg2rad(ra_deg)
+    return (-radius * np.sin(theta), radius * np.cos(theta))
+
+
+def test_ursae(filename=None):
+    # Ursa Major and Ursa Minor: the bright stars of both bears.
+    # Coordinates are J2000 right ascension and declination, in degrees.
+    if filename is None:
+        filename = test_ursae.__name__
+
+    ursa_major = np.array([
+        # Big Dipper: bowl, then the handle out to Alkaid. Alcor sits on Mizar.
+        _ursa_chart(165.932, 61.751),  # Dubhe
+        _ursa_chart(165.460, 56.382),  # Merak
+        _ursa_chart(178.457, 53.695),  # Phecda
+        _ursa_chart(183.856, 57.033),  # Megrez
+        _ursa_chart(193.507, 55.960),  # Alioth
+        _ursa_chart(200.981, 54.925),  # Mizar
+        _ursa_chart(201.306, 54.988),  # Alcor
+        _ursa_chart(206.886, 49.313),  # Alkaid
+        # Head, chest, and the four paws of the bear.
+        # _ursa_chart(127.567, 60.718),  # Muscida
+        # _ursa_chart(130.054, 64.328),  # pi2
+        # _ursa_chart(142.881, 63.062),  # 23 UMa
+        # _ursa_chart(147.749, 59.039),  # upsilon
+        # _ursa_chart(148.027, 54.064),  # phi
+        # _ursa_chart(143.218, 51.679),  # theta, Al Haud
+        # _ursa_chart(134.804, 48.042),  # Talitha
+        # _ursa_chart(135.907, 47.157),  # kappa, Talitha Australis
+        # _ursa_chart(154.275, 42.914),  # Tania Borealis
+        # _ursa_chart(155.583, 41.499),  # Tania Australis
+        # _ursa_chart(167.416, 44.499),  # psi
+        # _ursa_chart(176.513, 47.779),  # chi, Alkaphrah
+        # _ursa_chart(169.620, 33.094),  # Alula Borealis
+        # _ursa_chart(169.547, 31.531),  # Alula Australis
+    ])
+    ursa_minor = np.array([
+        # Little Dipper: Polaris at the end of the handle, Kochab and Pherkad in the bowl.
+        _ursa_chart(37.946, 89.264),   # Polaris
+        _ursa_chart(263.054, 86.586),  # Yildun
+        _ursa_chart(251.492, 82.037),  # epsilon
+        _ursa_chart(236.014, 77.794),  # zeta
+        _ursa_chart(244.377, 75.755),  # eta
+        _ursa_chart(222.677, 74.156),  # Kochab
+        _ursa_chart(230.182, 71.834),  # Pherkad
+    ])
+    n_major = len(ursa_major)
+    XX = np.vstack([ursa_major, ursa_minor])
+
+    # The little bear sits inside the ring of the great bear on this chart.
+    pole_distance = np.hypot(XX[:, 0], XX[:, 1])
+    assert pole_distance[n_major:].max() < pole_distance[:n_major].min()
+
+    dr = DRUHG(max_ranking=50, verbose=False)
+    dr.fit(XX)
+    labels = dr.labels_
+    n_clusters = len(set(labels)) - int(-1 in labels)
+    print('n_clusters', n_clusters)
+    print('major', labels[:n_major])
+    print('minor', labels[n_major:])
+
+    major_labels = set(labels[:n_major]) - {-1}
+    minor_labels = set(labels[n_major:]) - {-1}
+    # The two constellations stay separate: no cluster crosses the gap between them.
+    assert major_labels.isdisjoint(minor_labels)
+    assert len(minor_labels) == 1
+
+    if _plot_graph:
+        plt.close('all')
+        dr.plot(dr.labels_)
+        plt.savefig(filename + '.png')
     assert _not_fail_all

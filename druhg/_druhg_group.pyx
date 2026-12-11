@@ -17,7 +17,7 @@ import logging
 cdef np.double_t _group_PRECISION = 0.0000001
 cdef int _variant = 0  # 0 recip, 1 weighted recip, 2 weighted connections
 cdef int _height_variant = 0  # 0 area, 1 cluster, 2 shell, 3 edges, 4 shell_plus
-cdef int _l_variant = 0  # 0 use L1, 1 use L2 in the L1 slot
+cdef int _l_variant = 0  # 0 L1, 1 L2, 2 two_border, 4 L_side_L2
 
 cdef set_precision(np.double_t prec):
     _group_PRECISION = prec
@@ -33,6 +33,9 @@ def set_reciprocal_variant(name):
     ``sum_weighted_connections`` adds ``N_side v / N`` for each
     clusterizing side and tests
     ``L_1 sum(n_i d_i / N_i) >= L N_1 D / N_2``.
+
+    ``sum_ni_sq`` tests ``L sum(n_i^2) <= N_1 N_2 L_side``.
+    ``sum_ni_sq_di`` tests ``L sum(n_i^2 d_i) <= D N_1 N_2 L_side``.
     """
     global _variant
     if name == 'sum_reciprocals':
@@ -43,6 +46,20 @@ def set_reciprocal_variant(name):
         _variant = 2
     elif name == 'sum_product_reciprocals':
         _variant = 3
+    elif name == 'sum_weighted_reciprocal_area_dis':
+        _variant = 4
+    elif name == 'sum_weighted_reciprocal_area':
+        _variant = 5
+    elif name == 'sum_weighted_height_dis':
+        _variant = 6
+    elif name == 'sum_weighted_height':
+        _variant = 7
+    elif name == 'sum_reciprocals2':
+        _variant = 8
+    elif name == 'sum_ni_sq':
+        _variant = 9
+    elif name == 'sum_ni_sq_di':
+        _variant = 10
     else:
         raise ValueError(name)
 
@@ -53,6 +70,20 @@ def get_reciprocal_variant():
         return 'sum_weighted_connections'
     if _variant == 3:
         return 'sum_product_reciprocals'
+    if _variant == 4:
+        return 'sum_weighted_reciprocal_area_dis'
+    if _variant == 5:
+        return 'sum_weighted_reciprocal_area'
+    if _variant == 6:
+        return 'sum_weighted_height_dis'
+    if _variant == 7:
+        return 'sum_weighted_height'
+    if _variant == 8:
+        return 'sum_reciprocals2'
+    if _variant == 9:
+        return 'sum_ni_sq'
+    if _variant == 10:
+        return 'sum_ni_sq_di'
     return 'sum_reciprocals'
 
 def set_height_variant(name):
@@ -109,22 +140,36 @@ def get_height_variant():
     return 'edges'
 
 def set_l_variant(name):
-    """Choose which side fills the L1 slot in ``new_form`` / ``old_shells``.
+    """Choose how ``L`` and ``L_side`` are filled in ``will_cluster``.
 
-    ``L1`` is this side. ``L2`` is the other side.
-    ``L`` stays ``L1 + L2`` either way.
+    ``L1`` keeps this side in ``L_side`` and ``L = L1 + L2``.
+    ``L2`` sets ``L2 = border`` and ``L = L1 + L2``.
+    ``two_border`` sets ``L2 = 2 * border`` and ``L = L2``.
+    ``L_side_L2`` puts the other side in ``L_side`` and ``L = L1``.
     """
     global _l_variant
     if name == 'L1':
         _l_variant = 0
-    elif name == 'L2':
+    elif name == 'add_border':
         _l_variant = 1
+    elif name == 'two_border':
+        _l_variant = 2
+    elif name == 'one_border':
+        _l_variant = 3
+    elif name == 'Flip':
+        _l_variant = 4
     else:
         raise ValueError(name)
 
 def get_l_variant():
-    if _l_variant:
-        return 'L2'
+    if _l_variant == 1:
+        return 'add_border'
+    if _l_variant == 2:
+        return 'two_border'
+    if _l_variant == 3:
+        return 'one_border'
+    if _l_variant == 4:
+        return 'Flip'
     return 'L1'
 
 def allocate_buffer_clusters(np.intp_t num_points):
@@ -182,31 +227,78 @@ cdef class Group:
             L1 = <np.double_t>edges
             L2 = <np.double_t>oedges
 
-        L = L1 + L2
-        # The L1 slot is this side, unless set_l_variant('L2') fills it from the other side.
-        L_side = L2 if _l_variant else L1
+
+        L_side = L1
+        if _l_variant == 1: # add_border
+            L2 = border
+            L = L1 + L2
+        elif _l_variant == 2: # two_border
+            L2 = 2*border
+            L = L2
+        elif _l_variant == 3: # one_border
+            L2 = border
+            L = L2
+        elif _l_variant == 4: # Flip
+            L = L1
+            L_side = L2
+        else: # L1
+            L = L1 + L2
+
 
         if _variant == 3:
             variant = node.sum_product_reciprocals
             new_form = border / osize * L * variant
             old_shells = 1. * size * L_side
-            is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
         elif _variant == 2:
             # L_side * sum(n_i d_i / N_i) >= L * N_1 * D / N_2
             variant = node.sum_weighted_connections
             new_form = 1. * L_side * border * size
             old_shells = 1. * variant * L * osize
-            is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
         elif _variant == 1:
             variant = node.sum_weighted_reciprocals # the best
             new_form = border * osize * L_side * variant
             old_shells = 1. * size * L
-            is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
-        else:
+        elif _variant == 4:
+            # L1 * D*A_2 sum (n_i / d_i * A_i) >= N_1 * L
+            variant = node.sum_weighted_reciprocal_area_dis
+            new_form = border * (onode.area_height + osize) * L_side * variant
+            old_shells = 1. * size * L
+        elif _variant == 5:
+            # L1 * A_2 sum (n_i / A_i) >= N_1 * L
+            variant = node.sum_weighted_reciprocal_area
+            new_form = (onode.area_height + osize) * L_side * variant
+            old_shells = 1. * size * L
+        elif _variant == 6:
+            # L1 * D sum (n_i / d_i * h_i) >= N_1 * L
+            variant = node.sum_weighted_height_dis
+            new_form = border * L_side * variant
+            old_shells = 1. * size * L
+        elif _variant == 7:
+            # L1 * sum (n_i / h_i) >= N_1 * L
+            variant = node.sum_weighted_height
+            new_form = 1. * L_side * variant
+            old_shells = 1. * size * L
+        elif _variant == 8:
+            # L1 * N_2 D sum (1 / d_i) >= N_1 * L
+            variant = node.sum_reciprocals2
+            new_form = border * osize * L_side * variant
+            old_shells = 1. * size * L
+        elif _variant == 9:
+            # L * sum(n_i^2) <= N_1 * N_2 * L_side
+            variant = node.sum_ni_sq
+            old_shells = L * variant
+            new_form = 1. * size * osize * L_side
+        elif _variant == 10:
+            # L * sum(n_i^2 * d_i) <= N_1 * N_2 * L_side
+            variant = node.sum_ni_sq_di
+            old_shells = L * variant
+            new_form = 1. * size * osize * L_side * border
+        else:#######################
             variant = node.sum_reciprocals
             new_form = border * osize * L_side * variant
             old_shells = 1. * size * L
-            is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
+
+        is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
 
 
         logger = logging.getLogger(__package__)
@@ -249,13 +341,50 @@ cdef class Group:
                              + (0 if oedges_and_clustering < 0 else onode.sum_reciprocals) \
                              + ((1. / v) if same_parent_points != 0 else 0)
 
+        # 1 / di sum per cluster
+        node.sum_reciprocals2 = ((1. / v) if edges_and_clustering < 0 else node.sum_reciprocals) \
+                              + ((1. / v) if oedges_and_clustering < 0 else onode.sum_reciprocals)
+
         node.cum_clustering = (0 if edges_and_clustering < 0 else node.cum_clustering + edges_and_clustering) \
                             + (0 if oedges_and_clustering < 0 else onode.cum_clustering + oedges_and_clustering) \
                             + (1 if (edges_and_clustering < 0 or oedges_and_clustering < 0) else 0)
 
         node.sum_uniqs = (0 if edges_and_clustering < 0 else node.sum_uniqs) \
-                            + (0 if oedges_and_clustering < 0 else onode.sum_uniqs) \
-                            + (v if (edges_and_clustering < 0 or oedges_and_clustering < 0) else 0)
+                        + (0 if oedges_and_clustering < 0 else onode.sum_uniqs) \
+                        + (v if (edges_and_clustering < 0 or oedges_and_clustering < 0) else 0)
+
+        # ni^2 sum per cluster
+        node.sum_ni_sq = (pow(size, 2) if edges_and_clustering < 0 else node.sum_ni_sq) \
+                            + (pow(osize, 2) if oedges_and_clustering < 0 else onode.sum_ni_sq)
+
+        # ni^2 * di sum per cluster
+        node.sum_ni_sq_di = (pow(size, 2)*v if edges_and_clustering < 0 else node.sum_ni_sq_di) \
+                               + (pow(osize, 2)*v if oedges_and_clustering < 0 else onode.sum_ni_sq_di)
+
+
+        n_whole = <np.double_t>(size + osize)
+
+        # L1 * D sum (n_i / d_i * h_i) >= N_1 * L
+        if edges_and_clustering < 0:
+            weighted_x = size / v if v != 0. else 0.
+        else:
+            weighted_x = node.sum_weighted_height_dis
+        if oedges_and_clustering < 0:
+            weighted_y = osize / v if v != 0. else 0.
+        else:
+            weighted_y = onode.sum_weighted_height_dis
+        node.sum_weighted_height_dis = weighted_x + weighted_y
+
+        # L1 * sum (n_i / h_i) >= N_1 * L
+        if edges_and_clustering < 0:
+            weighted_x = size / v if v != 0. else 0.
+        else:
+            weighted_x = node.sum_weighted_height + node.sum_weighted_reciprocals
+        if oedges_and_clustering < 0:
+            weighted_y = osize / v if v != 0. else 0.
+        else:
+            weighted_y = onode.sum_weighted_height + onode.sum_weighted_reciprocals
+        node.sum_weighted_height = weighted_x + weighted_y
 
         # Path sum of every point up to this node: each side's paths, plus one
         # step for each of its points. An absorbed side is rebased the same way.
@@ -283,6 +412,29 @@ cdef class Group:
             weighted_y = onode.sum_weighted_reciprocals
         node.sum_weighted_reciprocals = weighted_x + weighted_y
 
+        # L1 * A_2 sum (n_i / d_i A_i) >= N_1 * L
+        if edges_and_clustering < 0:
+            weighted_x = size / (v * (area_x + size)) if v != 0. else 0.
+        else:
+            weighted_x = node.sum_weighted_reciprocal_area_dis
+        if oedges_and_clustering < 0:
+            weighted_y = osize / (v * (area_y + osize)) if v != 0. else 0.
+        else:
+            weighted_y = onode.sum_weighted_reciprocal_area_dis
+        node.sum_weighted_reciprocal_area_dis = weighted_x + weighted_y
+
+        # L1 * A_2 sum (n_i / A_i) >= N_1 * L
+        if edges_and_clustering < 0:
+            weighted_x = size / (1. * area_x + size) if v != 0. else 0.
+        else:
+            weighted_x = node.sum_weighted_reciprocal_area
+        if oedges_and_clustering < 0:
+            weighted_y = osize / (1. * area_y + osize) if v != 0. else 0.
+        else:
+            weighted_y = onode.sum_weighted_reciprocal_area
+        node.sum_weighted_reciprocal_area = weighted_x + weighted_y
+
+
         # n_i * d_i / N for each side that clusterizes. N is the whole connection.
         # A side that does not clusterize keeps the sum it already stored.
         if edges_and_clustering < 0:
@@ -306,15 +458,3 @@ cdef class Group:
         node.sum_product_reciprocals = weighted_x + weighted_y
 
         return res
-
-def debug_aggregate_heights(np.intp_t size, np.intp_t edges, np.intp_t area, np.intp_t cluster,
-                            np.intp_t osize, np.intp_t oedges, np.intp_t oarea, np.intp_t ocluster):
-    """Return ``(area_height, cluster_height)`` after one ``Group.aggregate``.
-
-    ``edges < 0`` means that side clusterized. A fresh pair is ``(2, 2)``.
-    """
-    cdef GroupNode node, onode
-    node = GroupNode(0, area, cluster, 0, 0, 0)
-    onode = GroupNode(0, oarea, ocluster, 0, 0, 0)
-    Group.aggregate(size, edges, &node, 1., osize, oedges, &onode)
-    return node.area_height, node.cluster_height
