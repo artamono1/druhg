@@ -5,9 +5,8 @@
 # cython: initializedcheck=False
 # cython: cdivision=True
 
-# Typed min-heaps for MST targeting bulks: (float, int) for reciprocity,
-# (int, int) for pending-edge counts.
-# Author: AI generated
+# Typed min-heaps and a growable buffer of point ids.
+# Author: Pavel Artamonov
 # License: 3-clause BSD
 
 cimport numpy as np

@@ -268,8 +268,9 @@ cdef class UniversalReciprocity (object):
             self.logger.debug('+Edge %s %s value %s rank %s', a,b, v, r)
 
 
-    cdef bint _pure_reciprocity(self, np.intp_t i, np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
-                                       Relation* rel, np.intp_t* infinitesimal):
+    cdef bint _pure_reciprocity(self, np.intp_t i,
+                                np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
+                                Relation* rel, np.intp_t* infinitesimal):
         cdef:
             np.intp_t r, j, \
                 parent, \
@@ -389,14 +390,12 @@ cdef class UniversalReciprocity (object):
                 self.logger.debug('  r %s, %s (%s) d %s (%s, %s)', rank+1, orank+1, inter, dis, dists[i, orank], dists[j, rank])
 
             if equidistance == 0:
-                # rel.raw_dis = dis
                 rel.endpoint = j
                 rel.max_rank = orank
                 rel.reciprocity = v
                 return 1
             if not is_equidistant or v < rel.reciprocity:
                 is_equidistant = 1
-                # rel.raw_dis = dis
                 rel.endpoint = j
                 rel.max_rank = orank
                 rel.reciprocity = v
@@ -413,10 +412,9 @@ cdef class UniversalReciprocity (object):
         self.opt_rank[i] = <np.intp_t> rel.max_rank
 
     cdef void _note_best(self, np.intp_t Q, np.double_t v, np.intp_t i) except *:
-        # One outer-heap update when this edge becomes the list's best.
+        # Update the outer heap only when this edge becomes the list's best.
         cdef np.intp_t pos
 
-        assert (self.best_points[Q] >= 0)
         if self.best_points[Q] >= 0 and v >= self.best_values[Q]:
             return
         self.best_values[Q] = v
@@ -430,7 +428,6 @@ cdef class UniversalReciprocity (object):
     cdef void _file_point(self, np.intp_t i, Relation* rel) except *:
         # One point, one target list: the cluster of its closest outsider.
         cdef np.intp_t Q
-        cdef np.double_t v
         cdef PointList points
 
         self._set_optimum(i, rel)
@@ -468,6 +465,7 @@ cdef class UniversalReciprocity (object):
         best_i = -1
         best_v = INF
         n_ops = 64
+        rel = Relation(0, 0, 0, 0, 0, 0)
         for k in range(points.size):
             n_ops -= 1
             if n_ops == 0:
@@ -475,7 +473,6 @@ cdef class UniversalReciprocity (object):
                 self._should_stop_mst()
             p = points.vals[k]
             if self.U.mark_up(p) == merged:
-                rel = Relation(0, 0, 0, 0, 0, 0)
                 self._clear_optimum(p)
                 if self._subjectively_closest(p, merged, inds, dists, &rel):
                     self._file_point(p, &rel)
@@ -553,7 +550,6 @@ cdef class UniversalReciprocity (object):
                     )
         self.log.knn_query_done()
         self._should_stop_mst()
-        # One contiguous view. Later lookups are pointer offsets, not row objects.
         knn_dist = np.ascontiguousarray(knn_dist)
         knn_indices = np.ascontiguousarray(knn_indices)
         dists = knn_dist
@@ -623,6 +619,7 @@ cdef class UniversalReciprocity (object):
             P = self.U.mark_up(i)
             self.result_write(v, i, j, self.opt_rank[i])
             R = self.U.union(i, j, P, Q)
+            # Both reprocessed lists append outsiders onto this one buffer.
             self.target_lists[R] = PointList()
             self._reprocess_list(P, R, inds, dists)
             self._reprocess_list(Q, R, inds, dists)
