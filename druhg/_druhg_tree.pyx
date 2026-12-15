@@ -322,7 +322,7 @@ cdef class UniversalReciprocity (object):
             return 1
         return 0
 
-    cdef bint _subjectively_closest(self, np.intp_t i, np.intp_t parent,
+    cdef bint _subjectally_closest(self, np.intp_t i, np.intp_t parent,
                                     np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
                                     Relation* rel):
         cdef:
@@ -474,7 +474,7 @@ cdef class UniversalReciprocity (object):
             p = points.vals[k]
             if self.U.mark_up(p) == merged:
                 self._clear_optimum(p)
-                if self._subjectively_closest(p, merged, inds, dists, &rel):
+                if self._subjectally_closest(p, merged, inds, dists, &rel):
                     self._file_point(p, &rel)
                 continue
             dest.append(p)
@@ -596,7 +596,7 @@ cdef class UniversalReciprocity (object):
         while i:
             self._should_stop_mst()
             i -= 1
-            if self._subjectively_closest(i, self.U.mark_up(i), inds, dists, &rel):
+            if self._subjectally_closest(i, self.U.mark_up(i), inds, dists, &rel):
                 self._file_point(i, &rel)
 
         self.log.info(f'MSTree: {self.heap_of_lists.size} target lists, {self.result_edges:.0f} pure edges {100.*self.result_edges/self.num_points:.2f}%. Continue with branch connections.')
