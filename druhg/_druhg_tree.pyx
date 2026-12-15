@@ -7,7 +7,8 @@
 
 # Builds minimum spanning tree for druhg algorithm
 # uses dialectics to evaluate reciprocity
-# links per-branch heap tops via a size min-heap, with a FIFO backup for one-way targets
+# files each point's closest outsider on its target's list, and merges
+# the best of those lists
 # Author: Pavel Artamonov
 # License: 3-clause BSD
 
@@ -26,10 +27,8 @@ cdef extern from "Python.h":
 from ._druhg_unionfind import UnionFind
 from ._druhg_unionfind cimport UnionFind
 from ._druhg_pairwise import PairwiseDistanceTreeSparse, PairwiseDistanceTreeGeneric
-from ._druhg_tree_heap import FloatIntMinHeap, IntIntMinHeap
-from ._druhg_tree_heap cimport FloatIntMinHeap, IntIntMinHeap
-
-from collections import deque
+from ._druhg_tree_heap import FloatIntMinHeap, PointList
+from ._druhg_tree_heap cimport FloatIntMinHeap, PointList
 
 import bisect
 
@@ -92,12 +91,15 @@ cdef class UniversalReciprocity (object):
         np.intp_t n_jobs
 
         UnionFind U
-        UnionFind B
 
-        list bulks # id gives storage
+        list target_lists # cluster id -> points that target it
 
-        IntIntMinHeap heap_of_sizes
-        object bulk_queue
+        np.ndarray best_values_arr
+        np.ndarray best_points_arr
+        np.double_t[:] best_values
+        np.intp_t[:] best_points
+
+        FloatIntMinHeap heap_of_lists
 
         np.ndarray ball_stamp_arr
         np.uint32_t[::1] ball_stamp
@@ -120,13 +122,11 @@ cdef class UniversalReciprocity (object):
         np.ndarray opt_values_arr
         np.ndarray opt_endpoints_arr
         np.ndarray opt_rank_arr
+        np.ndarray scan_from_arr
         np.double_t[:] opt_values
         np.intp_t[:] opt_endpoints
         np.intp_t[:] opt_rank
-
-        np.intp_t out_i
-        np.intp_t out_j
-        np.double_t out_v
+        np.intp_t[:] scan_from
 
     def __init__(self, algorithm, tree,
                  buffer_uf, buffer_fast, buffer_values,
@@ -179,8 +179,8 @@ cdef class UniversalReciprocity (object):
         self.U.nullify()
 
         self.result_edges = 0
-        self.heap_of_sizes = None
-        self.bulk_queue = None
+        self.heap_of_lists = None
+        self.target_lists = None
 
         self.result_values_arr = buffer_values
         if len(self.result_values_arr) < self.num_points - 1:
@@ -211,16 +211,21 @@ cdef class UniversalReciprocity (object):
     cpdef tuple get_buffers(self):
         return self.result_values_arr, self.U.parent_arr
 
+    cdef np.intp_t _target_heap_count(self):
+        if self.heap_of_lists is None:
+            return 0
+        return self.heap_of_lists.size
+
     cdef void _note_interrupt(self, reason) except *:
         if self.interrupted or self.result_edges >= self.num_points - 1:
             return
         self.interrupted = 1
         self.interrupt_reason = reason
-        self.log.note_interrupt(reason, self.heap_of_sizes.size + 1, self.result_edges, self.num_points)
+        self.log.note_interrupt(reason, self._target_heap_count() + 1, self.result_edges, self.num_points)
 
     cdef void _prompt_progress(self) except *:
         self.log.prompt_progress(
-            self.heap_of_sizes.size + 1, self.result_edges, self.num_points, time.monotonic() - self.t0)
+            self._target_heap_count() + 1, self.result_edges, self.num_points, time.monotonic() - self.t0)
         self.t_last_progress = time.monotonic()
 
     cdef void _should_stop_mst(self) except *:
@@ -241,7 +246,7 @@ cdef class UniversalReciprocity (object):
     cdef void _finish_mst(self, np.intp_t edge_cases) except *:
         self.log.finish_mst(
             self.interrupted, self.interrupt_reason,
-            self.heap_of_sizes.size,
+            self._target_heap_count(),
             self.result_edges, self.num_points,
             edge_cases, self.max_neighbors_search,
             time.monotonic() - self.t0)
@@ -321,21 +326,25 @@ cdef class UniversalReciprocity (object):
             return 1
         return 0
 
-    cdef bint _evaluate_reciprocity(self, np.intp_t i, np.intp_t parent, np.ndarray[np.intp_t, ndim=2] knn_indices, np.ndarray[np.double_t, ndim=2] knn_dist, Relation* rel):
+    cdef bint _subjectively_closest(self, np.intp_t i, np.intp_t parent, np.ndarray[np.intp_t, ndim=2] knn_indices, np.ndarray[np.double_t, ndim=2] knn_dist, Relation* rel):
         cdef:
-            int rank, orank, r, inter
-            np.intp_t j, \
-                res = 0
+            int rank, orank, r, inter, is_equidistant, start, found
+            np.intp_t j
 
-            np.double_t best, v, v1, v2, dis
+            np.double_t v, dis, equidistance
 
             np.intp_t[:] indices
             np.intp_t[:] oindices
             np.double_t[:] distances
             np.double_t[:] odistances
+        rel.reciprocity = INF
 
         indices = knn_indices[i]
         distances = knn_dist[i]
+
+        is_equidistant = 0
+        equidistance = 0
+        rank = 0
 
         self.ball_gen += 1
         if self.ball_gen == 0:
@@ -343,26 +352,39 @@ cdef class UniversalReciprocity (object):
             self.ball_stamp_arr.fill(0)
             self.ball_gen = 1
         self.ball_stamp[i] = self.ball_gen
-        best = INF
-        for r in range(0, self.max_neighbors_search):
 
-            dis = distances[r]
-            if dis - self.PRECISION > best: # v всегда >= dis по построению
-                break
+        # scan_from is the first neighbor that was outside the cluster last
+        # time. Earlier neighbors are still inside; stamp them so the shared
+        # count matches a walk from 0, then resume parent checks there.
+        start = <int>self.scan_from[i]
+        for r in range(start):
+            self.ball_stamp[indices[r]] = self.ball_gen
+
+        for r in range(start, <int>self.max_neighbors_search):
+            # Plateau is [first eligible, rank). A streak that reaches the end
+            # of the neighbor list never hits this and returns below.
+
+            if is_equidistant and r >= rank:
+                return 1
 
             j = indices[r]
             self.ball_stamp[j] = self.ball_gen
             if self.U.is_same_parent(parent, j):
                 continue
+
+            dis = distances[r]
             assert(dis > self.PRECISION)
 
+            if not is_equidistant:
+                self.scan_from[i] = r
+                rank = r + 1
+                while rank < self.max_neighbors_search and distances[rank] <= dis + self.PRECISION:
+                    self.ball_stamp[indices[rank]] = self.ball_gen
+                    rank += 1
+                if rank > r + 1:
+                    equidistance = dis
+
             odistances = knn_dist[j]
-
-            rank = r + 1
-            while rank < self.max_neighbors_search and distances[rank] <= dis + self.PRECISION:
-                self.ball_stamp[indices[rank]] = self.ball_gen
-                rank += 1
-
             oindices = knn_indices[j]
             orank = 0
             inter = 0
@@ -370,27 +392,28 @@ cdef class UniversalReciprocity (object):
                 inter += oindices[orank] != i and self.ball_stamp[oindices[orank]] == self.ball_gen
                 orank += 1
 
-            v1 = max(distances[orank - 1] + self.PRECISION,  dis * rank / (orank - inter)) # со своей стороны r<=oR
-            v2 = max(odistances[rank - 1] + self.PRECISION,  dis * orank / (rank - inter)) # с чужой стороны
-            v = min(v1, v2)
+            v = max(distances[orank - 1] + self.PRECISION,  dis * rank / (orank - inter)) # со своей стороны r<=oR
 
             assert(v!=0)
             assert(v+self.PRECISION>dis)
 
-            if v >= best:
-                continue
-
             if self.logger_debug:
-                self.logger.debug('%s-%s new best %s < %s', i,j, v, best)
+                self.logger.debug('%s-%s closest %s', i, j, v)
                 self.logger.debug('  r %s, %s (%s) d %s (%s, %s)', rank+1, orank+1, inter, dis, distances[orank], odistances[rank])
 
-            best = v
-            rel.endpoint = j
-            rel.max_rank = orank
-
-            res = 1
-        rel.reciprocity = best
-        return res
+            if equidistance == 0:
+                # rel.raw_dis = dis
+                rel.endpoint = j
+                rel.max_rank = orank
+                rel.reciprocity = v
+                return 1
+            if not is_equidistant or v < rel.reciprocity:
+                is_equidistant = 1
+                # rel.raw_dis = dis
+                rel.endpoint = j
+                rel.max_rank = orank
+                rel.reciprocity = v
+        return is_equidistant
 
     cdef void _clear_optimum(self, np.intp_t i):
         self.opt_values[i] = INF
@@ -402,94 +425,83 @@ cdef class UniversalReciprocity (object):
         self.opt_endpoints[i] = rel.endpoint
         self.opt_rank[i] = <np.intp_t> rel.max_rank
 
-    cdef void _absorb_heap(self, np.intp_t A, np.intp_t B, np.intp_t C) except *:
-        cdef FloatIntMinHeap small, large, ha, hb
+    cdef void _note_best(self, np.intp_t Q, np.double_t v, np.intp_t i) except *:
+        # One outer-heap update when this edge becomes the list's best.
+        cdef np.intp_t pos
 
-        ha = self.bulks[A]
-        hb = self.bulks[B]
-        self.bulks[A] = None
-        self.bulks[B] = None
-
-        assert(ha is not None)
-        assert(hb is not None)
-        assert(hb.size!=0)
-        if ha.size < hb.size:
-            small = ha
-            large = hb
+        assert (self.best_points[Q] >= 0)
+        if self.best_points[Q] >= 0 and v >= self.best_values[Q]:
+            return
+        self.best_values[Q] = v
+        self.best_points[Q] = i
+        pos = self.heap_of_lists.pos_of[Q]
+        if pos >= 0:
+            self.heap_of_lists.update_at(pos, v)
         else:
-            small = hb
-            large = ha
+            self.heap_of_lists.push(v, Q)
 
-        large.extend_from(small)
-        self.bulks[C] = large
-
-    cdef void _absorb_heap_init(self, np.intp_t A, np.intp_t B, np.intp_t C) except *:
-        cdef FloatIntMinHeap small, large, ha, hb
-
-        ha = self.bulks[A]
-        hb = self.bulks[B]
-        self.bulks[A] = None
-        self.bulks[B] = None
-
-        if ha is None and hb is None:
-            self.bulks[C] = FloatIntMinHeap()
-        elif ha is None:
-            self.bulks[C] = hb
-        elif hb is None:
-            self.bulks[C] = ha
-        else:
-            if ha.size < hb.size:
-                small = ha
-                large = hb
-            else:
-                small = hb
-                large = ha
-            large.extend_from(small)
-            self.bulks[C] = large
-
-    cdef bint _refresh_heap(self, np.intp_t A,
-                            np.ndarray[np.intp_t, ndim=2] knn_indices,
-                            np.ndarray[np.double_t, ndim=2] knn_dist) except *:
-        cdef FloatIntMinHeap heap
-        cdef np.intp_t i, j, p, op, n_ops
+    cdef void _file_point(self, np.intp_t i, Relation* rel) except *:
+        # One point, one target list: the cluster of its closest outsider.
+        cdef np.intp_t Q
         cdef np.double_t v
+        cdef PointList points
+
+        self._set_optimum(i, rel)
+        Q = self.U.mark_up(rel.endpoint)
+
+        points = self.target_lists[Q]
+        if points is None:
+            points = PointList()
+            self.target_lists[Q] = points
+
+        points.append(i)
+        self._note_best(Q, rel.reciprocity, i)
+
+    cdef void _reprocess_list(self, np.intp_t cluster, np.intp_t merged,
+                              np.ndarray[np.intp_t, ndim=2] knn_indices,
+                              np.ndarray[np.double_t, ndim=2] knn_dist) except *:
+        # Drop the list. Points inside the merged cluster lost their outsider
+        # and are scored again. Everyone else keeps the stored edge and moves
+        # to the merged cluster's list; that list's best is written once.
+        cdef PointList points, dest
+        cdef np.intp_t k, p, pos, best_i, n_ops
+        cdef np.double_t v, best_v
         cdef Relation rel
 
-        heap = self.bulks[A]
-        assert(heap is not None)
+        points = self.target_lists[cluster]
+        self.target_lists[cluster] = None
+        self.best_points[cluster] = -1
+        self.best_values[cluster] = INF
+        pos = self.heap_of_lists.pos_of[cluster]
+        if pos >= 0:
+            self.heap_of_lists.remove_at(pos)
+        if points is None or points.size == 0:
+            return
+
+        dest = self.target_lists[merged]
+        best_i = -1
+        best_v = INF
         n_ops = 64
-        while heap.size:
+        for k in range(points.size):
             n_ops -= 1
             if n_ops == 0:
                 n_ops = 64
                 self._should_stop_mst()
-
-            v = heap.keys[0]
-            i = heap.vals[0]
-            assert(i>=0)
-            j = self.opt_endpoints[i]
-            if j < 0:
-                heap.pop()
-                continue
-            p = self.U.mark_up(i)
-            op = self.U.mark_up(j)
-            if p == op:
+            p = points.vals[k]
+            if self.U.mark_up(p) == merged:
                 rel = Relation(0, 0, 0, 0, 0, 0)
-                self._clear_optimum(i)
-                if self._evaluate_reciprocity(i, p, knn_indices, knn_dist, &rel):
-                    self._set_optimum(i, &rel)
-                    heap.replace_root(rel.reciprocity, i)
-                else:
-                    heap.pop()
+                self._clear_optimum(p)
+                if self._subjectively_closest(p, merged, knn_indices, knn_dist, &rel):
+                    self._file_point(p, &rel)
                 continue
+            dest.append(p)
+            v = self.opt_values[p]
+            if v < best_v:
+                best_v = v
+                best_i = p
 
-            if self.opt_values[i] != v:
-                heap.replace_root(self.opt_values[i], i)
-                continue
-            self.out_i = i
-            self.out_j = j
-            return 1
-        return 0
+        if best_i >= 0:
+            self._note_best(merged, best_v, best_i)
 
     cdef void _compute_tree_edges(self) except *:
         cdef np.intp_t edge_cases
@@ -508,14 +520,14 @@ cdef class UniversalReciprocity (object):
 
     cdef np.intp_t _form_mst(self) except -1:
         # DRUHG
-        # computes DRUHG spanning tree from a FIFO of targeting bulks
+        # Closest outsider of each point is appended to that target's list.
+        # The outer heap stores each list's best edge. Merging retires both
+        # lists. Only points inside the merged cluster are scored again;
+        # outsiders are refiled under the new cluster with the stored edge.
         cdef:
-            np.intp_t i, j, p, op, pp, A, B, C, \
+            np.intp_t i, j, p, op, P, Q, R, \
                 warn, infinitesimal, edge_cases
             np.double_t v
-            FloatIntMinHeap heap
-            FloatIntMinHeap Bheap
-            IntIntMinHeap heap_of_sizes
 
             Relation rel = Relation(0,0,0,0, 0,0)
 
@@ -526,21 +538,19 @@ cdef class UniversalReciprocity (object):
         self.opt_values_arr = np.full(N, INF)
         self.opt_endpoints_arr = np.full(N, -1, dtype=np.intp)
         self.opt_rank_arr = np.zeros(N, dtype=np.intp)
+        self.scan_from_arr = np.zeros(N, dtype=np.intp)
         self.opt_values = self.opt_values_arr
         self.opt_endpoints = self.opt_endpoints_arr
         self.opt_rank = self.opt_rank_arr
+        self.scan_from = self.scan_from_arr
 
-        self.bulks = [None for _ in range(2 * N)]
-        self.B = UnionFind(
-            self.num_points,
-            np.zeros(2 * N, dtype=np.intp),
-        )
-        self.B.nullify()
-        self.heap_of_sizes = IntIntMinHeap(N)
-        self.bulk_queue = deque()
-        self.out_i = -1
-        self.out_j = -1
-        self.out_v = INF
+        self.target_lists = [None] * (2 * N)
+        self.best_values_arr = np.full(2 * N, INF)
+        self.best_points_arr = np.full(2 * N, -1, dtype=np.intp)
+        self.best_values = self.best_values_arr
+        self.best_points = self.best_points_arr
+        self.heap_of_lists = FloatIntMinHeap(N)
+        self.heap_of_lists.enable_index(2 * N)
 
         edge_cases = 0
         self.log.knn_query_start(
@@ -571,13 +581,7 @@ cdef class UniversalReciprocity (object):
                 j = rel.endpoint
                 self.result_write(rel.reciprocity, i, j, rel.max_rank - 1)
                 p, op = self.U.mark_up(i), self.U.mark_up(j)
-                pp = self.U.union(i, rel.endpoint, p, op)
-
-                p, op = self.B.bulk_up(i), self.B.bulk_up(j)
-                if p != op:
-                    pp = self.B.union_bulks(i, j, p, op)
-                    self._absorb_heap_init(p, op, pp)
-                    heap = self.bulks[pp]
+                self.U.union(i, rel.endpoint, p, op)
 
                 if rel.reciprocity == 0.: # values match
                     warn += 1
@@ -586,21 +590,6 @@ cdef class UniversalReciprocity (object):
                 if rel.max_rank > 2:
                     i += 1  # need to relaunch same index
                     continue
-
-            if self._evaluate_reciprocity(i, self.U.mark_up(i), knn_indices, knn_dist, &rel):
-                self._set_optimum(i, &rel)
-                j = rel.endpoint
-                p, op = self.B.bulk_up(i), self.B.bulk_up(j)
-                pp = p
-                if p != op:
-                    pp = self.B.union_bulks(i, j, p, op)
-                    self._absorb_heap_init(p, op, pp)
-                heap = self.bulks[pp]
-                if heap is None:
-                    heap = FloatIntMinHeap()
-                    self.bulks[pp] = heap
-                heap.push(rel.reciprocity, i)
-
 
         if self.result_edges >= self.num_points - 1:
             self.log.info('Two subjects only')
@@ -613,61 +602,36 @@ cdef class UniversalReciprocity (object):
             self.log.warning('Some distances('+str(infinitesimal)+') are smaller than self.PRECISION ('+str(self.PRECISION)+
                    ') level. Try decreasing double_precision parameter.')
 
-        # Prefer smallest targeting bulks; one-way targets wait on bulk_queue.
-        for A in range(self.B.next_label):
-            heap = self.bulks[A]
-            if heap is not None:
-                self.heap_of_sizes.append_unsorted(heap.size, A)
-        self.heap_of_sizes.heapify()
-        self.log.info(f'MSTree: {self.heap_of_sizes.size} bulks, {self.result_edges:.0f} pure edges {100.*self.result_edges/self.num_points:.2f}%. Continue with branch connections.')
+        # Pure unions are finished, so target cluster ids stay live until a merge.
+        i = self.num_points
+        while i:
+            self._should_stop_mst()
+            i -= 1
+            if self._subjectively_closest(i, self.U.mark_up(i), knn_indices, knn_dist, &rel):
+                self._file_point(i, &rel)
+
+        self.log.info(f'MSTree: {self.heap_of_lists.size} target lists, {self.result_edges:.0f} pure edges {100.*self.result_edges/self.num_points:.2f}%. Continue with branch connections.')
 
 #### Main loop.
-#### Linking all bulk's opt connection until it's opt targets to other bulk, then merge
+#### The best list edge joins its two clusters. Both lists are then dropped.
         while self.result_edges < self.num_points - 1 :
             self._should_stop_mst()
 
-            if self.heap_of_sizes.size != 0:
-                A = self.heap_of_sizes.vals[0]
-                self.heap_of_sizes.pop()
-            elif self.bulk_queue:
-                A = self.bulk_queue.popleft()
-            else:
+            if self.heap_of_lists.size == 0:
                 break
-
-            heap = self.bulks[A]
-            if heap is None or heap.size == 0:
+            Q = self.heap_of_lists.vals[0]
+            self.heap_of_lists.pop()
+            i = self.best_points[Q]
+            if i < 0:
                 continue
 
-            v, i = heap.keys[0], heap.vals[0]
+            v = self.best_values[Q]
             j = self.opt_endpoints[i]
-            B = self.B.bulk_up(j)
-            if A != B:
-                C = self.B.union_bulks(i, j, A, B)
-                self._absorb_heap(A, B, C)
-                if self._refresh_heap(C, knn_indices, knn_dist):
-                    heap = self.bulks[C]
-                    self.heap_of_sizes.push(heap.size, C)
-                continue
-
-            while True:
-                self.result_write(v, i, j, self.opt_rank[i])
-                self.U.union(i, j, self.U.mark_up(i), self.U.mark_up(j))
-
-                if self._refresh_heap(A, knn_indices, knn_dist):
-                    B = self.B.bulk_up(self.out_j)
-                    if A != B: # no inside connections
-                        Bheap = self.bulks[B]
-                        if Bheap is not None:
-                            i = Bheap.vals[0]
-                            j = self.opt_endpoints[i]
-                            if j >= 0 and A == self.B.bulk_up(j): # A->B and B->A: size-heap, not backup queue
-                                self.heap_of_sizes.push(heap.size + Bheap.size, A)
-                                break
-                        self.bulk_queue.append(A)
-                        break
-                else:
-                    break
-                v, i = heap.keys[0], heap.vals[0]
-                j = self.opt_endpoints[i]
+            P = self.U.mark_up(i)
+            self.result_write(v, i, j, self.opt_rank[i])
+            R = self.U.union(i, j, P, Q)
+            self.target_lists[R] = PointList()
+            self._reprocess_list(P, R, knn_indices, knn_dist)
+            self._reprocess_list(Q, R, knn_indices, knn_dist)
 
         return edge_cases
