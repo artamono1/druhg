@@ -30,8 +30,6 @@ from ._druhg_pairwise import PairwiseDistanceTreeSparse, PairwiseDistanceTreeGen
 from ._druhg_tree_heap import FloatIntMinHeap, PointList
 from ._druhg_tree_heap cimport FloatIntMinHeap, PointList
 
-import bisect
-
 cdef np.double_t INF = sys.float_info.max
 
 def allocate_buffer_values(np.intp_t num_points):
@@ -270,54 +268,51 @@ cdef class UniversalReciprocity (object):
             self.logger.debug('+Edge %s %s value %s rank %s', a,b, v, r)
 
 
-    cdef bint _pure_reciprocity(self, np.intp_t i, np.ndarray[np.intp_t, ndim=2] knn_indices, np.ndarray[np.double_t, ndim=2] knn_dist,
+    cdef bint _pure_reciprocity(self, np.intp_t i, np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
                                        Relation* rel, np.intp_t* infinitesimal):
         cdef:
             np.intp_t r, j, \
                 parent, \
                 rank
 
-            np.double_t dis, core_dis
-
-            np.ndarray indices, oindices
-            np.ndarray distances, odistances
+            np.double_t dis, core_dis, odis
 
         parent = self.U.mark_up(i)
-        indices = knn_indices[i]
-        distances = knn_dist[i]
 
         rel.reciprocity = INF
-        core_dis = distances[0]
+        core_dis = dists[i, 0]
         for r in range(0, self.max_neighbors_search):
-            j = indices[r]
+            j = inds[i, r]
             if parent == self.U.mark_up(j):
                 continue
 
-            dis = distances[r]
+            dis = dists[i, r]
             if dis > core_dis + self.PRECISION:
                 break
 
             if dis == 0.: # degenerate case.
                 rel.reciprocity = 0.
                 rel.endpoint = j
-                rel.max_rank = bisect.bisect(distances, 0. + self.PRECISION) + 1
+                rank = 0
+                while rank < self.max_neighbors_search and dists[i, rank] <= self.PRECISION:
+                    rank += 1
+                rel.max_rank = rank + 1
                 return 1
             infinitesimal += dis <= self.PRECISION
 
-            odistances = knn_dist[j]
-            if odistances[0] + self.PRECISION < dis:
+            if dists[j, 0] + self.PRECISION < dis:
                 return 0
 
             rank = r + 1
-            while rank < self.max_neighbors_search and distances[rank] <= dis + self.PRECISION:
+            while rank < self.max_neighbors_search and dists[i, rank] <= dis + self.PRECISION:
                 rank += 1
 
-            odis = odistances[rank - 1]
+            odis = dists[j, rank - 1]
             if odis >= dis + self.PRECISION:
                 continue
             if odis + self.PRECISION <= dis :
                 continue
-            if rank < self.max_neighbors_search and odistances[rank] < dis + self.PRECISION:
+            if rank < self.max_neighbors_search and dists[j, rank] < dis + self.PRECISION:
                 continue
 
             rel.reciprocity = dis
@@ -326,21 +321,15 @@ cdef class UniversalReciprocity (object):
             return 1
         return 0
 
-    cdef bint _subjectively_closest(self, np.intp_t i, np.intp_t parent, np.ndarray[np.intp_t, ndim=2] knn_indices, np.ndarray[np.double_t, ndim=2] knn_dist, Relation* rel):
+    cdef bint _subjectively_closest(self, np.intp_t i, np.intp_t parent,
+                                    np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
+                                    Relation* rel):
         cdef:
-            int rank, orank, r, inter, is_equidistant, start, found
+            int rank, orank, r, inter, is_equidistant, start
             np.intp_t j
 
             np.double_t v, dis, equidistance
-
-            np.intp_t[:] indices
-            np.intp_t[:] oindices
-            np.double_t[:] distances
-            np.double_t[:] odistances
         rel.reciprocity = INF
-
-        indices = knn_indices[i]
-        distances = knn_dist[i]
 
         is_equidistant = 0
         equidistance = 0
@@ -358,7 +347,7 @@ cdef class UniversalReciprocity (object):
         # count matches a walk from 0, then resume parent checks there.
         start = <int>self.scan_from[i]
         for r in range(start):
-            self.ball_stamp[indices[r]] = self.ball_gen
+            self.ball_stamp[inds[i, r]] = self.ball_gen
 
         for r in range(start, <int>self.max_neighbors_search):
             # Plateau is [first eligible, rank). A streak that reaches the end
@@ -367,39 +356,37 @@ cdef class UniversalReciprocity (object):
             if is_equidistant and r >= rank:
                 return 1
 
-            j = indices[r]
+            j = inds[i, r]
             self.ball_stamp[j] = self.ball_gen
             if self.U.is_same_parent(parent, j):
                 continue
 
-            dis = distances[r]
+            dis = dists[i, r]
             assert(dis > self.PRECISION)
 
             if not is_equidistant:
                 self.scan_from[i] = r
                 rank = r + 1
-                while rank < self.max_neighbors_search and distances[rank] <= dis + self.PRECISION:
-                    self.ball_stamp[indices[rank]] = self.ball_gen
+                while rank < self.max_neighbors_search and dists[i, rank] <= dis + self.PRECISION:
+                    self.ball_stamp[inds[i, rank]] = self.ball_gen
                     rank += 1
                 if rank > r + 1:
                     equidistance = dis
 
-            odistances = knn_dist[j]
-            oindices = knn_indices[j]
             orank = 0
             inter = 0
-            while orank < self.max_neighbors_search and odistances[orank] <= dis + self.PRECISION:
-                inter += oindices[orank] != i and self.ball_stamp[oindices[orank]] == self.ball_gen
+            while orank < self.max_neighbors_search and dists[j, orank] <= dis + self.PRECISION:
+                inter += inds[j, orank] != i and self.ball_stamp[inds[j, orank]] == self.ball_gen
                 orank += 1
 
-            v = max(distances[orank - 1] + self.PRECISION,  dis * rank / (orank - inter)) # со своей стороны r<=oR
+            v = max(dists[i, orank - 1] + self.PRECISION,  dis * rank / (orank - inter)) # со своей стороны r<=oR
 
             assert(v!=0)
             assert(v+self.PRECISION>dis)
 
             if self.logger_debug:
                 self.logger.debug('%s-%s closest %s', i, j, v)
-                self.logger.debug('  r %s, %s (%s) d %s (%s, %s)', rank+1, orank+1, inter, dis, distances[orank], odistances[rank])
+                self.logger.debug('  r %s, %s (%s) d %s (%s, %s)', rank+1, orank+1, inter, dis, dists[i, orank], dists[j, rank])
 
             if equidistance == 0:
                 # rel.raw_dis = dis
@@ -458,8 +445,7 @@ cdef class UniversalReciprocity (object):
         self._note_best(Q, rel.reciprocity, i)
 
     cdef void _reprocess_list(self, np.intp_t cluster, np.intp_t merged,
-                              np.ndarray[np.intp_t, ndim=2] knn_indices,
-                              np.ndarray[np.double_t, ndim=2] knn_dist) except *:
+                              np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists) except *:
         # Drop the list. Points inside the merged cluster lost their outsider
         # and are scored again. Everyone else keeps the stored edge and moves
         # to the merged cluster's list; that list's best is written once.
@@ -491,7 +477,7 @@ cdef class UniversalReciprocity (object):
             if self.U.mark_up(p) == merged:
                 rel = Relation(0, 0, 0, 0, 0, 0)
                 self._clear_optimum(p)
-                if self._subjectively_closest(p, merged, knn_indices, knn_dist, &rel):
+                if self._subjectively_closest(p, merged, inds, dists, &rel):
                     self._file_point(p, &rel)
                 continue
             dest.append(p)
@@ -533,6 +519,8 @@ cdef class UniversalReciprocity (object):
 
             np.ndarray[np.double_t, ndim=2] knn_dist
             np.ndarray[np.intp_t, ndim=2] knn_indices
+            np.double_t[:, ::1] dists
+            np.intp_t[:, ::1] inds
 
         N = self.num_points
         self.opt_values_arr = np.full(N, INF)
@@ -565,6 +553,11 @@ cdef class UniversalReciprocity (object):
                     )
         self.log.knn_query_done()
         self._should_stop_mst()
+        # One contiguous view. Later lookups are pointer offsets, not row objects.
+        knn_dist = np.ascontiguousarray(knn_dist)
+        knn_indices = np.ascontiguousarray(knn_indices)
+        dists = knn_dist
+        inds = knn_indices
 
 #### Initialization and pure reciprocity (ranks equal)
         self.log.info(f'MSTree: initializing nearest connections. Pure autoconnect.')
@@ -574,10 +567,10 @@ cdef class UniversalReciprocity (object):
         while i:
             self._should_stop_mst()
             i -= 1
-            if knn_dist[i][0] < 0.:
-                self.log.error('Distances cannot be negative! Exiting. '+str(i)+' '+str(knn_dist[i][0]))
+            if dists[i, 0] < 0.:
+                self.log.error('Distances cannot be negative! Exiting. '+str(i)+' '+str(dists[i, 0]))
                 return edge_cases
-            if self._pure_reciprocity(i, knn_indices, knn_dist, &rel, &infinitesimal):
+            if self._pure_reciprocity(i, inds, dists, &rel, &infinitesimal):
                 j = rel.endpoint
                 self.result_write(rel.reciprocity, i, j, rel.max_rank - 1)
                 p, op = self.U.mark_up(i), self.U.mark_up(j)
@@ -607,7 +600,7 @@ cdef class UniversalReciprocity (object):
         while i:
             self._should_stop_mst()
             i -= 1
-            if self._subjectively_closest(i, self.U.mark_up(i), knn_indices, knn_dist, &rel):
+            if self._subjectively_closest(i, self.U.mark_up(i), inds, dists, &rel):
                 self._file_point(i, &rel)
 
         self.log.info(f'MSTree: {self.heap_of_lists.size} target lists, {self.result_edges:.0f} pure edges {100.*self.result_edges/self.num_points:.2f}%. Continue with branch connections.')
@@ -631,7 +624,7 @@ cdef class UniversalReciprocity (object):
             self.result_write(v, i, j, self.opt_rank[i])
             R = self.U.union(i, j, P, Q)
             self.target_lists[R] = PointList()
-            self._reprocess_list(P, R, knn_indices, knn_dist)
-            self._reprocess_list(Q, R, knn_indices, knn_dist)
+            self._reprocess_list(P, R, inds, dists)
+            self._reprocess_list(Q, R, inds, dists)
 
         return edge_cases
