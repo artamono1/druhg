@@ -17,6 +17,7 @@ cdef class FloatIntMinHeap:
     cdef void _siftup(self, np.intp_t pos) noexcept nogil
     cdef void enable_index(self, np.intp_t n) except *
     cdef void push(self, np.double_t key, np.intp_t val) except *
+    cdef void append_unsorted(self, np.double_t key, np.intp_t val) except *
     cdef void pop(self) noexcept nogil
     cdef void remove_at(self, np.intp_t pos) noexcept nogil
     cdef void update_at(self, np.intp_t pos, np.double_t key) noexcept nogil

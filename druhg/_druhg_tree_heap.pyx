@@ -165,6 +165,17 @@ cdef class FloatIntMinHeap:
         self.size = pos + 1
         self._siftdown(0, pos)
 
+    cdef void append_unsorted(self, np.double_t key, np.intp_t val) except *:
+        # Call heapify() before any heap operation.
+        cdef np.intp_t pos
+
+        pos = self.size
+        if pos >= self.capacity:
+            self._grow(pos + 1)
+        self.keys[pos] = key
+        self.vals[pos] = val
+        self.size = pos + 1
+
     cdef void pop(self) noexcept nogil:
         cdef np.intp_t last
 

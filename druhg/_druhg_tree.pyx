@@ -8,7 +8,8 @@
 # Builds minimum spanning tree for druhg algorithm
 # uses dialectics to evaluate reciprocity
 # files each point's closest outsider on its target's list, and merges
-# the best of those lists
+# the best of those lists. Bulks (closed groups of targeting clusters) grow
+# smallest first, committing only edges the global order would commit too.
 # Author: Pavel Artamonov
 # License: 3-clause BSD
 
@@ -27,10 +28,15 @@ cdef extern from "Python.h":
 from ._druhg_unionfind import UnionFind
 from ._druhg_unionfind cimport UnionFind
 from ._druhg_pairwise import PairwiseDistanceTreeSparse, PairwiseDistanceTreeGeneric
-from ._druhg_tree_heap import FloatIntMinHeap, PointList
-from ._druhg_tree_heap cimport FloatIntMinHeap, PointList
+from ._druhg_tree_heap import FloatIntMinHeap, IntIntMinHeap, PointList
+from ._druhg_tree_heap cimport FloatIntMinHeap, IntIntMinHeap, PointList
 
 cdef np.double_t INF = sys.float_info.max
+
+cdef enum:
+    BULK_IDLE = 0
+    BULK_ACTIVE = 1
+    BULK_BLOCKED = 2
 
 def allocate_buffer_values(np.intp_t num_points):
     return np.empty((num_points - 1), dtype=np.double)
@@ -97,7 +103,32 @@ cdef class UniversalReciprocity (object):
         np.double_t[:] best_values
         np.intp_t[:] best_points
 
-        FloatIntMinHeap heap_of_lists
+        # Bulk: union of clusters closed under targeting. No point targets
+        # across a bulk border, so bulks evolve independently below their
+        # border distances.
+        UnionFind B
+        bint bulks_ready
+        bint local_commits
+        list bulk_edges # bulk id -> lazy heap of (v, i), i the best of a list
+        list bulk_borders # bulk id -> lazy heap of (distance to outside, x)
+        np.ndarray bulk_size_arr
+        np.ndarray bulk_border_arr
+        np.ndarray bulk_state_arr
+        np.ndarray border_scan_arr
+        np.intp_t[:] bulk_size
+        np.double_t[:] bulk_border
+        np.intp_t[:] bulk_state
+        np.intp_t[:] border_scan
+        IntIntMinHeap active_bulks # (size, bulk)
+        FloatIntMinHeap blocked_bulks # (v, i) of the bulk's best edge
+        FloatIntMinHeap border_heap # (border, bulk)
+        PointList new_bulks
+        np.double_t border_floor
+        np.intp_t local_edges
+        np.intp_t global_edges
+
+        np.double_t[:, ::1] dists
+        np.intp_t[:, ::1] inds
 
         np.ndarray ball_stamp_arr
         np.uint32_t[::1] ball_stamp
@@ -138,6 +169,7 @@ cdef class UniversalReciprocity (object):
         self.logger_debug = self.log.debug_enabled
 
         self.PRECISION = kwargs.get('double_precision', 0.0000001)  # relevant if distances are tiny
+        self.local_commits = bool(kwargs.get('bulk_local_commits', True))  # False: plain global order
         self.n_jobs = n_jobs
 
         if algorithm == 0 or algorithm == 1:
@@ -177,7 +209,8 @@ cdef class UniversalReciprocity (object):
         self.U.nullify()
 
         self.result_edges = 0
-        self.heap_of_lists = None
+        self.active_bulks = None
+        self.blocked_bulks = None
         self.target_lists = None
 
         self.result_values_arr = buffer_values
@@ -210,9 +243,9 @@ cdef class UniversalReciprocity (object):
         return self.result_values_arr, self.U.parent_arr
 
     cdef np.intp_t _target_heap_count(self):
-        if self.heap_of_lists is None:
+        if self.active_bulks is None:
             return 0
-        return self.heap_of_lists.size
+        return self.active_bulks.size + self.blocked_bulks.size
 
     cdef void _note_interrupt(self, reason) except *:
         if self.interrupted or self.result_edges >= self.num_points - 1:
@@ -412,26 +445,29 @@ cdef class UniversalReciprocity (object):
         self.opt_rank[i] = <np.intp_t> rel.max_rank
 
     cdef void _note_best(self, np.intp_t Q, np.double_t v, np.intp_t i) except *:
-        # Update the outer heap only when this edge becomes the list's best.
-        cdef np.intp_t pos
+        # Ties go to the smaller point id so the order never depends on cluster labels.
+        # Bulk heaps are lazy: an entry (v, i) is live while i is still its list's best.
+        cdef np.intp_t b
 
-        if self.best_points[Q] >= 0 and v >= self.best_values[Q]:
+        b = self.best_points[Q]
+        if b >= 0 and (v > self.best_values[Q] or (v == self.best_values[Q] and i >= b)):
             return
         self.best_values[Q] = v
         self.best_points[Q] = i
-        pos = self.heap_of_lists.pos_of[Q]
-        if pos >= 0:
-            self.heap_of_lists.update_at(pos, v)
-        else:
-            self.heap_of_lists.push(v, Q)
+        if self.bulks_ready:
+            (<FloatIntMinHeap> self.bulk_edges[self.B.bulk_up(i)]).push(v, i)
 
     cdef void _file_point(self, np.intp_t i, Relation* rel) except *:
         # One point, one target list: the cluster of its closest outsider.
-        cdef np.intp_t Q
+        cdef np.intp_t Q, a, b
         cdef PointList points
 
         self._set_optimum(i, rel)
         Q = self.U.mark_up(rel.endpoint)
+        a = self.B.bulk_up(i)
+        b = self.B.bulk_up(rel.endpoint)
+        if a != b:
+            self._join_bulks(a, b)
 
         points = self.target_lists[Q]
         if points is None:
@@ -455,9 +491,6 @@ cdef class UniversalReciprocity (object):
         self.target_lists[cluster] = None
         self.best_points[cluster] = -1
         self.best_values[cluster] = INF
-        pos = self.heap_of_lists.pos_of[cluster]
-        if pos >= 0:
-            self.heap_of_lists.remove_at(pos)
         if points is None or points.size == 0:
             return
 
@@ -479,12 +512,229 @@ cdef class UniversalReciprocity (object):
                 continue
             dest.append(p)
             v = self.opt_values[p]
-            if v < best_v:
+            if v < best_v or (v == best_v and p < best_i):
                 best_v = v
                 best_i = p
 
         if best_i >= 0:
             self._note_best(merged, best_v, best_i)
+
+    cdef np.intp_t _join_bulks(self, np.intp_t a, np.intp_t b) except -1:
+        cdef np.intp_t c
+        cdef FloatIntMinHeap ha, hb
+
+        c = self.B.union_bulks(a, b, a, b)
+        self.bulk_size[c] = self.bulk_size[a] + self.bulk_size[b]
+        self.bulk_state[a] = BULK_IDLE
+        self.bulk_state[b] = BULK_IDLE
+        if not self.bulks_ready:
+            return c
+
+        ha = self.bulk_edges[a]
+        hb = self.bulk_edges[b]
+        if ha.size < hb.size:
+            ha, hb = hb, ha
+        ha.extend_from(hb)
+        self.bulk_edges[c] = ha
+        self.bulk_edges[a] = None
+        self.bulk_edges[b] = None
+
+        ha = self.bulk_borders[a]
+        hb = self.bulk_borders[b]
+        if ha.size < hb.size:
+            ha, hb = hb, ha
+        ha.extend_from(hb)
+        self.bulk_borders[c] = ha
+        self.bulk_borders[a] = None
+        self.bulk_borders[b] = None
+
+        self.new_bulks.append(c)
+        return c
+
+    cdef np.double_t _bulk_border(self, np.intp_t c) except *:
+        # Distance from the bulk to the nearest point outside it. Any edge
+        # crossing the border is at least this long, and an edge value is
+        # never below its length. A row without outsiders bounds by its last
+        # distance. Keys only grow as the bulk grows, so the heap fixes lazily.
+        cdef FloatIntMinHeap heap
+        cdef np.intp_t x, r, r0, k
+
+        heap = self.bulk_borders[c]
+        k = self.max_neighbors_search
+        while True:
+            x = heap.vals[0]
+            r0 = self.border_scan[x]
+            r = r0
+            while r < k and self.B.bulk_up(self.inds[x, r]) == c:
+                r += 1
+            if r == r0:
+                return heap.keys[0]
+            self.border_scan[x] = r
+            heap.replace_root(self.dists[x, r] if r < k else self.dists[x, k - 1], x)
+
+    cdef void _clean_border_heap(self):
+        while self.border_heap.size and self.B.parent[self.border_heap.vals[0]] != 0:
+            self.border_heap.pop()
+
+    cdef np.double_t _other_border(self, np.intp_t b) except *:
+        # Smallest border among the live bulks other than b.
+        cdef np.double_t key, res
+        cdef np.intp_t val
+
+        self._clean_border_heap()
+        if self.border_heap.size == 0:
+            return INF
+        if self.border_heap.vals[0] != b:
+            return self.border_heap.keys[0]
+        key = self.border_heap.keys[0]
+        val = self.border_heap.vals[0]
+        self.border_heap.pop()
+        self._clean_border_heap()
+        res = self.border_heap.keys[0] if self.border_heap.size else INF
+        self.border_heap.push(key, val)
+        return res
+
+    cdef bint _is_safe(self, np.intp_t b, np.double_t v) except -1:
+        # Edges between b and another bulk c are at least
+        # max(border(b), border(c)), and merged bulks never border lower
+        # than their parts. Below that, nothing outside b can reach b.
+        cdef np.double_t t
+
+        if not self.local_commits:
+            return 0
+        t = self.bulk_border[b]
+        if v + self.PRECISION < t:
+            return 1
+        t = max(t, self._other_border(b))
+        return v + self.PRECISION < t
+
+    cdef bint _bulk_best(self, np.intp_t b, np.double_t* v, np.intp_t* i):
+        cdef FloatIntMinHeap heap
+        cdef np.intp_t p, j, Q
+
+        heap = self.bulk_edges[b]
+        while heap.size:
+            p = heap.vals[0]
+            j = self.opt_endpoints[p]
+            if j >= 0:
+                Q = self.U.mark_up(j)
+                if self.best_points[Q] == p and self.best_values[Q] == heap.keys[0]:
+                    v[0] = heap.keys[0]
+                    i[0] = p
+                    return 1
+            heap.pop()
+        return 0
+
+    cdef void _activate(self, np.intp_t b) except *:
+        if self.bulk_state[b] == BULK_ACTIVE:
+            return
+        self.bulk_state[b] = BULK_ACTIVE
+        self.active_bulks.push(self.bulk_size[b], b)
+
+    cdef void _settle_new_bulks(self) except *:
+        # Borders of bulks born during the last merge; then wake blocked
+        # bulks that the risen smallest border makes safe.
+        cdef np.intp_t k, c, b, i, i2
+        cdef np.double_t v, v2, floor
+
+        for k in range(self.new_bulks.size):
+            c = self.new_bulks.vals[k]
+            if self.B.parent[c] != 0:
+                continue
+            self.bulk_border[c] = self._bulk_border(c)
+            self.border_heap.push(self.bulk_border[c], c)
+            self._activate(c)
+        self.new_bulks.size = 0
+
+        if not self.local_commits:
+            return
+        self._clean_border_heap()
+        if self.border_heap.size == 0:
+            return
+        floor = self.border_heap.keys[0]
+        if floor <= self.border_floor:
+            return
+        self.border_floor = floor
+        while self.blocked_bulks.size and self.blocked_bulks.keys[0] + self.PRECISION < floor:
+            v = self.blocked_bulks.keys[0]
+            i = self.blocked_bulks.vals[0]
+            self.blocked_bulks.pop()
+            b = self.B.bulk_up(i)
+            if self.bulk_state[b] != BULK_BLOCKED:
+                continue
+            if self._bulk_best(b, &v2, &i2) and i2 == i and v2 == v:
+                self.bulk_state[b] = BULK_IDLE
+                self._activate(b)
+
+    cdef void _commit(self, np.intp_t i) except *:
+        cdef np.intp_t j, P, Q, R
+
+        j = self.opt_endpoints[i]
+        P = self.U.mark_up(i)
+        Q = self.U.mark_up(j)
+        self.result_write(self.opt_values[i], i, j, self.opt_rank[i])
+        R = self.U.union(i, j, P, Q)
+        # Both reprocessed lists append outsiders onto this one buffer.
+        self.target_lists[R] = PointList()
+        self._reprocess_list(P, R, self.inds, self.dists)
+        self._reprocess_list(Q, R, self.inds, self.dists)
+        self._settle_new_bulks()
+
+    cdef void _run_bulk(self, np.intp_t b) except *:
+        # Commit the bulk's best edges while they are safe. A merge into a
+        # larger bulk hands the work to the size queue.
+        cdef np.intp_t i
+        cdef np.double_t v
+
+        while self.result_edges < self.num_points - 1:
+            self._should_stop_mst()
+            if not self._bulk_best(b, &v, &i):
+                self.bulk_state[b] = BULK_IDLE
+                return
+            if not self._is_safe(b, v):
+                self.bulk_state[b] = BULK_BLOCKED
+                self.blocked_bulks.push(v, i)
+                return
+            self._commit(i)
+            self.local_edges += 1
+            if self.B.parent[b] != 0:
+                return
+
+    cdef void _ready_bulks(self) except *:
+        # Heaps are built once after the initial filing, which already joined
+        # bulks through the union-find alone.
+        cdef np.intp_t N, x, b, Q
+        cdef FloatIntMinHeap heap
+
+        N = self.num_points
+        for x in range(N):
+            b = self.B.bulk_up(x)
+            if self.bulk_edges[b] is None:
+                self.bulk_edges[b] = FloatIntMinHeap()
+                self.bulk_borders[b] = FloatIntMinHeap()
+            self.border_scan[x] = 0
+            (<FloatIntMinHeap> self.bulk_borders[b]).append_unsorted(self.dists[x, 0], x)
+        for Q in range(self.U.next_label):
+            x = self.best_points[Q]
+            if x >= 0:
+                (<FloatIntMinHeap> self.bulk_edges[self.B.bulk_up(x)]).append_unsorted(self.best_values[Q], x)
+        self.bulks_ready = 1
+
+        for x in range(N):
+            b = self.B.bulk_up(x)
+            if self.bulk_border[b] >= 0.:
+                continue
+            heap = self.bulk_edges[b]
+            heap.heapify()
+            heap = self.bulk_borders[b]
+            heap.heapify()
+            self.bulk_border[b] = self._bulk_border(b)
+            self.border_heap.push(self.bulk_border[b], b)
+            self._activate(b)
+
+        self._clean_border_heap()
+        if self.border_heap.size:
+            self.border_floor = self.border_heap.keys[0]
 
     cdef void _compute_tree_edges(self) except *:
         cdef np.intp_t edge_cases
@@ -504,13 +754,13 @@ cdef class UniversalReciprocity (object):
     cdef np.intp_t _form_mst(self) except -1:
         # DRUHG
         # Closest outsider of each point is appended to that target's list.
-        # The outer heap stores each list's best edge. Merging retires both
+        # Each bulk's heap stores its lists' best edges. Merging retires both
         # lists. Only points inside the merged cluster are scored again;
         # outsiders are refiled under the new cluster with the stored edge.
         cdef:
-            np.intp_t i, j, p, op, P, Q, R, \
+            np.intp_t i, j, p, op, P, Q, \
                 warn, infinitesimal, edge_cases
-            np.double_t v
+            np.double_t v, v2
 
             Relation rel = Relation(0,0,0,0, 0,0)
 
@@ -534,8 +784,27 @@ cdef class UniversalReciprocity (object):
         self.best_points_arr = np.full(2 * N, -1, dtype=np.intp)
         self.best_values = self.best_values_arr
         self.best_points = self.best_points_arr
-        self.heap_of_lists = FloatIntMinHeap(N)
-        self.heap_of_lists.enable_index(2 * N)
+
+        self.B = UnionFind(N, np.zeros(2 * N, dtype=np.intp))
+        self.B.nullify()
+        self.bulks_ready = 0
+        self.bulk_edges = [None] * (2 * N)
+        self.bulk_borders = [None] * (2 * N)
+        self.bulk_size_arr = np.ones(2 * N, dtype=np.intp)
+        self.bulk_border_arr = np.full(2 * N, -1.)
+        self.bulk_state_arr = np.zeros(2 * N, dtype=np.intp)
+        self.border_scan_arr = np.zeros(N, dtype=np.intp)
+        self.bulk_size = self.bulk_size_arr
+        self.bulk_border = self.bulk_border_arr
+        self.bulk_state = self.bulk_state_arr
+        self.border_scan = self.border_scan_arr
+        self.active_bulks = IntIntMinHeap()
+        self.blocked_bulks = FloatIntMinHeap()
+        self.border_heap = FloatIntMinHeap()
+        self.new_bulks = PointList()
+        self.border_floor = -INF
+        self.local_edges = 0
+        self.global_edges = 0
 
         edge_cases = 0
         self.log.knn_query_start(
@@ -554,6 +823,8 @@ cdef class UniversalReciprocity (object):
         knn_indices = np.ascontiguousarray(knn_indices)
         dists = knn_dist
         inds = knn_indices
+        self.dists = dists
+        self.inds = inds
 
 #### Initialization and pure reciprocity (ranks equal)
         self.log.info(f'MSTree: initializing nearest connections. Pure autoconnect.')
@@ -571,6 +842,9 @@ cdef class UniversalReciprocity (object):
                 self.result_write(rel.reciprocity, i, j, rel.max_rank - 1)
                 p, op = self.U.mark_up(i), self.U.mark_up(j)
                 self.U.union(i, rel.endpoint, p, op)
+                p, op = self.B.bulk_up(i), self.B.bulk_up(j)
+                if p != op:
+                    self._join_bulks(p, op)
 
                 if rel.reciprocity == 0.: # values match
                     warn += 1
@@ -599,29 +873,39 @@ cdef class UniversalReciprocity (object):
             if self._subjectally_closest(i, self.U.mark_up(i), inds, dists, &rel):
                 self._file_point(i, &rel)
 
-        self.log.info(f'MSTree: {self.heap_of_lists.size} target lists, {self.result_edges:.0f} pure edges {100.*self.result_edges/self.num_points:.2f}%. Continue with branch connections.')
+        self._ready_bulks()
+        self.log.info(f'MSTree: {self.active_bulks.size} bulks, {self.result_edges:.0f} pure edges {100.*self.result_edges/self.num_points:.2f}%. Continue with branch connections.')
 
 #### Main loop.
-#### The best list edge joins its two clusters. Both lists are then dropped.
+#### Smallest bulks commit their safe edges first. When every bulk is
+#### blocked, the global best edge is committed; it is safe by definition.
         while self.result_edges < self.num_points - 1 :
             self._should_stop_mst()
 
-            if self.heap_of_lists.size == 0:
-                break
-            Q = self.heap_of_lists.vals[0]
-            self.heap_of_lists.pop()
-            i = self.best_points[Q]
-            if i < 0:
+            if self.active_bulks.size:
+                P = self.active_bulks.vals[0]
+                self.active_bulks.pop()
+                if self.B.parent[P] != 0 or self.bulk_state[P] != BULK_ACTIVE:
+                    continue
+                self._run_bulk(P)
                 continue
 
-            v = self.best_values[Q]
-            j = self.opt_endpoints[i]
-            P = self.U.mark_up(i)
-            self.result_write(v, i, j, self.opt_rank[i])
-            R = self.U.union(i, j, P, Q)
-            # Both reprocessed lists append outsiders onto this one buffer.
-            self.target_lists[R] = PointList()
-            self._reprocess_list(P, R, inds, dists)
-            self._reprocess_list(Q, R, inds, dists)
+            P = -1
+            while self.blocked_bulks.size:
+                v = self.blocked_bulks.keys[0]
+                i = self.blocked_bulks.vals[0]
+                self.blocked_bulks.pop()
+                Q = self.B.bulk_up(i)
+                if self.bulk_state[Q] == BULK_BLOCKED and self._bulk_best(Q, &v2, &j) and j == i and v2 == v:
+                    P = Q
+                    break
+            if P < 0:
+                break
+            self.bulk_state[P] = BULK_IDLE
+            self._commit(i)
+            self.global_edges += 1
+            if self.B.parent[P] == 0:
+                self._activate(P)
 
+        self.log.info(f'MSTree: {self.local_edges} edges committed inside bulks, {self.global_edges} by global order.')
         return edge_cases
