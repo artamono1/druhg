@@ -96,7 +96,7 @@ cdef class UniversalReciprocity (object):
         list bulk_borders # bulk id -> heap of its points' nearest outside neighbor
 
         IntIntMinHeap bulk_sizes_heap
-        FloatIntMinHeap bulk_unproven_heap # bulks whose border is beyond the kNN horizon
+        FloatIntMinHeap bulk_parked_heap # blocked at the kNN horizon with an inner top edge
 
         np.ndarray ball_stamp_arr
         np.uint32_t[::1] ball_stamp
@@ -120,15 +120,11 @@ cdef class UniversalReciprocity (object):
         np.ndarray opt_endpoints_arr
         np.ndarray opt_rank_arr
         np.ndarray cluster_scan_from_arr
-        np.ndarray bulk_border_arr
-        np.ndarray bulk_border_point_arr
         np.ndarray bulk_size_arr
         np.double_t[:] opt_values
         np.intp_t[:] opt_endpoints
         np.intp_t[:] opt_rank
         np.intp_t[:] cluster_scan_from
-        np.double_t[:] bulk_border # 0 when every kNN neighbor is inside the bulk
-        np.intp_t[:] bulk_border_point # outside point that set bulk_border
         np.intp_t[:] bulk_size
 
         np.intp_t out_i
@@ -186,7 +182,7 @@ cdef class UniversalReciprocity (object):
 
         self.result_edges = 0
         self.bulk_sizes_heap = None
-        self.bulk_unproven_heap = None
+        self.bulk_parked_heap = None
         self.cluster_target_lists = None
         self.bulk_values = None
         self.bulk_borders = None
@@ -223,7 +219,7 @@ cdef class UniversalReciprocity (object):
     cdef np.intp_t _target_heap_count(self):
         if self.bulk_sizes_heap is None:
             return 0
-        return self.bulk_sizes_heap.size + self.bulk_unproven_heap.size
+        return self.bulk_sizes_heap.size + self.bulk_parked_heap.size
 
     cdef void _note_interrupt(self, reason) except *:
         if self.interrupted or self.result_edges >= self.num_points - 1:
@@ -449,57 +445,45 @@ cdef class UniversalReciprocity (object):
     cdef void _push_bulk_size(self, np.intp_t bulk) except *:
         self.bulk_sizes_heap.push(self.bulk_size[bulk], bulk)
 
-    cdef void _scan_bulk_border(self, np.intp_t a, np.intp_t bulk,
-                           np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists):
-        # a's nearest kNN neighbor outside the bulk. Neighbors before
-        # cluster_scan_from share a's cluster and so its bulk. 0 when every neighbor is inside.
+    cdef np.double_t _scan_bulk_border(self, np.intp_t a, np.intp_t bulk,
+                                       np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
+                                       np.intp_t* blocker):
+        # Distance from a to its nearest kNN neighbor outside the bulk, which
+        # becomes the blocker. Neighbors before cluster_scan_from share a's
+        # cluster and so its bulk. When every neighbor is inside, no outside
+        # point is closer than the K-th one and the blocker is -1.
         cdef np.intp_t r, j
 
         for r in range(self.cluster_scan_from[a], self.max_neighbors_search):
             j = inds[a, r]
             if self.bulk_uf.bulk_up(j) != bulk:
-                self.bulk_border[a] = dists[a, r]
-                self.bulk_border_point[a] = j
-                return
-        self.bulk_border[a] = 0.
-        self.bulk_border_point[a] = -1
+                blocker[0] = j
+                return dists[a, r]
+        blocker[0] = -1
+        return dists[a, self.max_neighbors_search - 1]
 
-    cdef void _note_bulk_border(self, np.intp_t j, np.double_t d, np.intp_t a) except *:
-        # a lies within d of j, outside j's bulk. 0 never rises.
+    cdef np.intp_t _bulk_border_fits(self, np.intp_t bulk, np.double_t v,
+                                     np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists) except -3:
+        # -2 when v stays below the bulk's border. Otherwise the border is
+        # validated and its blocker returned, -1 for an enclosed point.
+        # Each point has one entry and borders only grow as the bulk grows,
+        # so a key never exceeds its point's border and a v below the top
+        # key needs no validation. A rescan that finds the same distance
+        # confirms the key; a larger one re-keys it.
         cdef FloatIntMinHeap heap
-
-        if d >= self.bulk_border[j]:
-            return
-        self.bulk_border[j] = d
-        self.bulk_border_point[j] = a
-        heap = self.bulk_borders[self.bulk_uf.bulk_up(j)]
-        heap.push(d, j)
-
-    cdef bint _bulk_border_fits(self, np.intp_t bulk, np.double_t v,
-                           np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists) except -1:
-        # Whether v stays below the bulk's border. Keys never exceed the border
-        # they stand for, so a v below the top key needs no validation. When
-        # it is not below, the top is validated and on 0 it is the blocker.
-        # An entry is live while its key equals bulk_border of its point.
-        cdef FloatIntMinHeap heap
-        cdef np.intp_t a
-        cdef np.double_t key
+        cdef np.intp_t a, blocker
+        cdef np.double_t key, d
 
         heap = self.bulk_borders[bulk]
         while True:
             key = heap.keys[0]
             if v + self.PRECISION < key:
-                return 1
+                return -2
             a = heap.vals[0]
-            if key != self.bulk_border[a]:
-                heap.pop()
-                continue
-            if key == 0. or self.bulk_uf.bulk_up(self.bulk_border_point[a]) != bulk:
-                return 0
-            self._scan_bulk_border(a, bulk, inds, dists)
-            if self.bulk_border[a] > 0.:
-                self._note_bulk_border(self.bulk_border_point[a], self.bulk_border[a], a)
-            heap.replace_root(self.bulk_border[a], a)
+            d = self._scan_bulk_border(a, bulk, inds, dists, &blocker)
+            if d == key:
+                return blocker
+            heap.replace_root(d, a)
 
     cdef void _file_point(self, np.intp_t i, Relation* rel) except *:
         # One point, one target list: the cluster of its closest outsider.
@@ -623,14 +607,15 @@ cdef class UniversalReciprocity (object):
         # joins the bulk of its blocking neighbor and is requeued by its new
         # size. When the block is the kNN horizon and the target is inside,
         # the bulk is parked; parked bulks commit one edge each in value
-        # order once no safe work is left. This step is not proven.
+        # order once no safe work is left. Then every bulk with edges is
+        # parked, so the smallest parked edge is the global minimum.
         #
         cdef:
             np.intp_t i, j, a, blocker, cluster_i, cluster_j, merged_cluster, \
                 bulk, bulk_i, bulk_j, merged_bulk, \
-                warn, infinitesimal, edge_cases, n_unproven = 0
+                warn, infinitesimal, edge_cases, n_parked = 0
             np.double_t v
-            bint unproven
+            bint parked
             FloatIntMinHeap heap
 
             Relation rel = Relation(0,0,0,0, 0,0)
@@ -639,24 +624,17 @@ cdef class UniversalReciprocity (object):
             np.ndarray[np.intp_t, ndim=2] knn_indices
             np.double_t[:, ::1] dists
             np.intp_t[:, ::1] inds
-            np.intp_t[:] own_bulk_border_point
-            np.double_t[:] own_bulk_border
-
         N = self.num_points
         self.opt_values_arr = np.full(N, INF)
         self.opt_endpoints_arr = np.full(N, -1, dtype=np.intp)
         self.opt_rank_arr = np.zeros(N, dtype=np.intp)
         self.cluster_scan_from_arr = np.zeros(N, dtype=np.intp)
-        self.bulk_border_arr = np.zeros(N)
-        self.bulk_border_point_arr = np.full(N, -1, dtype=np.intp)
         self.bulk_size_arr = np.zeros(2 * N, dtype=np.intp)
         self.bulk_size_arr[:N] = 1
         self.opt_values = self.opt_values_arr
         self.opt_endpoints = self.opt_endpoints_arr
         self.opt_rank = self.opt_rank_arr
         self.cluster_scan_from = self.cluster_scan_from_arr
-        self.bulk_border = self.bulk_border_arr
-        self.bulk_border_point = self.bulk_border_point_arr
         self.bulk_size = self.bulk_size_arr
 
         self.cluster_target_lists = [None] * (2 * N)
@@ -665,7 +643,7 @@ cdef class UniversalReciprocity (object):
         self.bulk_uf = UnionFind(N, np.zeros(2 * N, dtype=np.intp))
         self.bulk_uf.nullify()
         self.bulk_sizes_heap = IntIntMinHeap(N)
-        self.bulk_unproven_heap = FloatIntMinHeap()
+        self.bulk_parked_heap = FloatIntMinHeap()
         self.out_i = -1
         self.out_j = -1
 
@@ -741,13 +719,7 @@ cdef class UniversalReciprocity (object):
             if heap is None:
                 heap = FloatIntMinHeap()
                 self.bulk_borders[bulk] = heap
-            self._scan_bulk_border(a, bulk, inds, dists)
-            heap.push(self.bulk_border[a], a)
-        own_bulk_border_point = self.bulk_border_point_arr.copy()
-        own_bulk_border = self.bulk_border_arr.copy()
-        for a in range(N):
-            if own_bulk_border_point[a] >= 0:
-                self._note_bulk_border(own_bulk_border_point[a], own_bulk_border[a], a)
+            heap.push(self._scan_bulk_border(a, bulk, inds, dists, &blocker), a)
 
         for bulk in range(self.bulk_uf.next_label):
             if self.bulk_borders[bulk] is not None and self.bulk_uf.parent[bulk] == 0:
@@ -763,11 +735,11 @@ cdef class UniversalReciprocity (object):
             if self.bulk_sizes_heap.size != 0:
                 bulk = self.bulk_sizes_heap.vals[0]
                 self.bulk_sizes_heap.pop()
-                unproven = 0
-            elif self.bulk_unproven_heap.size != 0:
-                bulk = self.bulk_unproven_heap.vals[0]
-                self.bulk_unproven_heap.pop()
-                unproven = 1
+                parked = 0
+            elif self.bulk_parked_heap.size != 0:
+                bulk = self.bulk_parked_heap.vals[0]
+                self.bulk_parked_heap.pop()
+                parked = 1
             else:
                 break
             if self.bulk_uf.parent[bulk] != 0:
@@ -780,21 +752,19 @@ cdef class UniversalReciprocity (object):
                 v = self.opt_values[i]
                 bulk_j = self.bulk_uf.bulk_up(j)
 
-                if unproven and bulk_j == bulk:
-                    if self.bulk_unproven_heap.size != 0 and v > self.bulk_unproven_heap.keys[0]:
-                        self.bulk_unproven_heap.push(v, bulk)
+                if parked and bulk_j == bulk:
+                    if self.bulk_parked_heap.size != 0 and v > self.bulk_parked_heap.keys[0]:
+                        self.bulk_parked_heap.push(v, bulk)
                         break
                 else:
-                    if not self._bulk_border_fits(bulk, v, inds, dists):
-                        heap = self.bulk_borders[bulk]
-                        a = heap.vals[0]
-                        if self.bulk_border[a] > 0.:
-                            blocker = self.bulk_border_point[a]
-                            merged_bulk = self._union_bulks(a, blocker, bulk, self.bulk_uf.bulk_up(blocker))
+                    blocker = self._bulk_border_fits(bulk, v, inds, dists)
+                    if blocker != -2:
+                        if blocker >= 0:
+                            merged_bulk = self._union_bulks(i, blocker, bulk, self.bulk_uf.bulk_up(blocker))
                         elif bulk_j != bulk:
                             merged_bulk = self._union_bulks(i, j, bulk, bulk_j)
                         else:
-                            self.bulk_unproven_heap.push(v, bulk)
+                            self.bulk_parked_heap.push(v, bulk)
                             break
                         self._push_bulk_size(merged_bulk)
                         break
@@ -808,10 +778,10 @@ cdef class UniversalReciprocity (object):
                 self.cluster_target_lists[merged_cluster] = PointList()
                 self._reprocess_cluster_list(cluster_i, merged_cluster, inds, dists)
                 self._reprocess_cluster_list(cluster_j, merged_cluster, inds, dists)
-                if unproven:
-                    n_unproven += 1
+                if parked:
+                    n_parked += 1
                     self._push_bulk_size(bulk)
                     break
 
-        self.log.info(f'MSTree: {n_unproven} edges committed without a proven border.')
+        self.log.info(f'MSTree: {n_parked} edges committed from parked bulks.')
         return edge_cases
