@@ -17,7 +17,7 @@ import logging
 cdef np.double_t _group_PRECISION = 0.0000001
 cdef int _variant = 0  # 0 recip, 1 weighted recip, 2 weighted connections
 cdef int _height_variant = 0  # 0 area, 1 cluster, 2 shell, 3 edges, 4 shell_plus
-cdef int _l_variant = 0  # 0 L1, 1 L2, 2 two_border, 4 L_side_L2, 5 edges_border, 6 oedges_border, 7 sum_edges_border, 8 edges+1_border
+cdef int _l_variant = 0  # 0 L1, 1 L2, 2 two_border, 4 L_side_L2, 5 edges_border, 6 oedges_border, 7 sum_edges_border, 8 edges+1_border, 11 no_ls
 
 cdef set_precision(np.double_t prec):
     _group_PRECISION = prec
@@ -169,6 +169,7 @@ def set_l_variant(name):
     ``edges+1_border`` sets ``L2 = border * (edges + 1)`` and ``L = L2``.
     ``osize_border`` sets ``L2 = border * osize`` and ``L = L2``.
     ``other_cluster`` keeps ``L_side = L1`` and sets ``L = L2``.
+    ``no_ls`` sets ``L_side = L1 = L2 = L = 1``.
     """
     global _l_variant
     if name == 'L1':
@@ -193,6 +194,8 @@ def set_l_variant(name):
         _l_variant = 9
     elif name == 'other_cluster':
         _l_variant = 10
+    elif name == 'no_ls':
+        _l_variant = 11
     else:
         raise ValueError(name)
 
@@ -217,6 +220,8 @@ def get_l_variant():
         return 'osize_border'
     if _l_variant == 10:
         return 'other_cluster'
+    if _l_variant == 11:
+        return 'no_ls'
     return 'L1'
 
 def allocate_buffer_clusters(np.intp_t num_points):
@@ -308,6 +313,10 @@ cdef class Group:
             L = L2
         elif _l_variant == 10: # other_clucter
             L = L2
+        elif _l_variant == 11: # No Ls
+            L_side = L1 = 1.
+            L2 = 1.
+            L = 1.
         else: # L1
             L = L1 + L2
 

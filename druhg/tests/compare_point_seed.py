@@ -208,6 +208,7 @@ L_VARIANTS = (
     'L1', 'add_border', 'two_border', 'one_border',
     'edges_border', 'oedges_border',
     'sum_edges_border', 'edges+1_border', 'osize_border', 'other_cluster',
+    'no_ls',
 )
 HEIGHT_VARIANTS = ('uniq_edges', 'uniq_sizes')
 RECIPROCALS = (
