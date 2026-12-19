@@ -114,7 +114,7 @@ cdef class Clusterizer:
             np.double_t v, pair_sum, pair_conn, pair_prod, limit = 0.
 
         data_dict = {}
-        outlier = GroupNode(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)  # stub, values are ignored
+        outlier = GroupNode(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)  # stub, values are ignored
 
         logger = logging.getLogger(__package__)
 
@@ -142,6 +142,7 @@ cdef class Clusterizer:
                 # Product: each side adds n*N/d = 2/v, so the sum is 4/v.
                 # ni^2: each side adds 1^2, so the sum is 2.
                 # ni^2 * d: each side adds v, so the sum is 2v.
+                # ni * d: each side adds v, so the sum is 2v.
                 pair_sum = 1. / v if v != 0. else 0.
                 pair_weighted_sum = 1.*(y_size + 1) / (v *(y_size + 1)) if v != 0. else 0.
                 pair_weighted_sum2 = 1.*(y_size + 1) / (1. *(y_size + 1)) if v != 0. else 0.
@@ -149,10 +150,11 @@ cdef class Clusterizer:
                 pair_prod = 4. / v if v != 0. else 0.
                 pair_ni_sq = 1.+y_size
                 pair_ni_sq_di = v * (1.+y_size)
+                pair_ni_di = v * (1.+y_size)
                 data_dict[p] = GroupNode(pair_sum, (y_size+1)*pair_sum, v, 1, y_size + 1, 0, pair_sum,
                     pair_conn, pair_prod, \
                     pair_weighted_sum, pair_weighted_sum2, (y_size + 1)*pair_sum, y_size + 1,
-                    pair_ni_sq, pair_ni_sq_di)
+                    pair_ni_sq, pair_ni_sq_di, pair_ni_di)
 
         logger.info('Labeling: %s nodes allocated', len(data_dict))
 

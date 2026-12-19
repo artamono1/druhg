@@ -17,7 +17,7 @@ import logging
 cdef np.double_t _group_PRECISION = 0.0000001
 cdef int _variant = 0  # 0 recip, 1 weighted recip, 2 weighted connections
 cdef int _height_variant = 0  # 0 area, 1 cluster, 2 shell, 3 edges, 4 shell_plus
-cdef int _l_variant = 0  # 0 L1, 1 L2, 2 two_border, 4 L_side_L2
+cdef int _l_variant = 0  # 0 L1, 1 L2, 2 two_border, 4 L_side_L2, 5 edges_border, 6 oedges_border, 7 sum_edges_border, 8 edges+1_border
 
 cdef set_precision(np.double_t prec):
     _group_PRECISION = prec
@@ -36,6 +36,8 @@ def set_reciprocal_variant(name):
 
     ``sum_ni_sq`` tests ``L sum(n_i^2) <= N_1 N_2 L_side``.
     ``sum_ni_sq_di`` tests ``L sum(n_i^2 d_i) <= D N_1 N_2 L_side``.
+    ``sum_ni_sq_flip`` tests ``L_side sum(n_i^2) <= N_1 N_2 L``.
+    ``sum_ni_sq_di_flip`` tests ``L_side sum(n_i^2 d_i) <= D N_1 N_2 L``.
     """
     global _variant
     if name == 'sum_reciprocals':
@@ -60,6 +62,10 @@ def set_reciprocal_variant(name):
         _variant = 9
     elif name == 'sum_ni_sq_di':
         _variant = 10
+    elif name == 'sum_ni_sq_di_flip':
+        _variant = 11
+    elif name == 'sum_ni_sq_flip':
+        _variant = 12
     else:
         raise ValueError(name)
 
@@ -84,6 +90,10 @@ def get_reciprocal_variant():
         return 'sum_ni_sq'
     if _variant == 10:
         return 'sum_ni_sq_di'
+    if _variant == 11:
+        return 'sum_ni_sq_di_flip'
+    if _variant == 12:
+        return 'sum_ni_sq_flip'
     return 'sum_reciprocals'
 
 def set_height_variant(name):
@@ -94,6 +104,8 @@ def set_height_variant(name):
     ``shell`` is ``area - cluster``.
     ``shell_plus`` is ``area + size`` on each side.
     ``edges`` keeps the link count, for comparison.
+    ``uniq_edges`` is ``D * edges - sum(d_i)`` of unique links.
+    ``uniq_sizes`` is ``D * N - sum(n_i d_i)`` of clusterizing sides.
 
     ``edges`` in ``new_form`` / ``old_shells`` becomes this side's value.
     ``edges + oedges`` becomes the sum of both sides.
@@ -117,6 +129,8 @@ def set_height_variant(name):
         _height_variant = 7
     elif name == 'uniq_edges':
         _height_variant = 8
+    elif name == 'uniq_sizes':
+        _height_variant = 9
     else:
         raise ValueError(name)
 
@@ -137,6 +151,8 @@ def get_height_variant():
         return 'none'
     if _height_variant == 8: # the best
         return 'uniq_edges'
+    if _height_variant == 9:
+        return 'uniq_sizes'
     return 'edges'
 
 def set_l_variant(name):
@@ -145,7 +161,14 @@ def set_l_variant(name):
     ``L1`` keeps this side in ``L_side`` and ``L = L1 + L2``.
     ``L2`` sets ``L2 = border`` and ``L = L1 + L2``.
     ``two_border`` sets ``L2 = 2 * border`` and ``L = L2``.
+    ``one_border`` sets ``L2 = border`` and ``L = L2``.
     ``L_side_L2`` puts the other side in ``L_side`` and ``L = L1``.
+    ``edges_border`` sets ``L2 = border * edges`` and ``L = L2``.
+    ``oedges_border`` sets ``L2 = border * oedges`` and ``L = L2``.
+    ``sum_edges_border`` sets ``L2 = border * (edges + oedges)`` and ``L = L2``.
+    ``edges+1_border`` sets ``L2 = border * (edges + 1)`` and ``L = L2``.
+    ``osize_border`` sets ``L2 = border * osize`` and ``L = L2``.
+    ``other_cluster`` keeps ``L_side = L1`` and sets ``L = L2``.
     """
     global _l_variant
     if name == 'L1':
@@ -158,6 +181,18 @@ def set_l_variant(name):
         _l_variant = 3
     elif name == 'Flip':
         _l_variant = 4
+    elif name == 'edges_border':
+        _l_variant = 5
+    elif name == 'oedges_border':
+        _l_variant = 6
+    elif name == 'sum_edges_border':
+        _l_variant = 7
+    elif name == 'edges+1_border':
+        _l_variant = 8
+    elif name == 'osize_border':
+        _l_variant = 9
+    elif name == 'other_cluster':
+        _l_variant = 10
     else:
         raise ValueError(name)
 
@@ -170,6 +205,18 @@ def get_l_variant():
         return 'one_border'
     if _l_variant == 4:
         return 'Flip'
+    if _l_variant == 5:
+        return 'edges_border'
+    if _l_variant == 6:
+        return 'oedges_border'
+    if _l_variant == 7:
+        return 'sum_edges_border'
+    if _l_variant == 8:
+        return 'edges+1_border'
+    if _l_variant == 9:
+        return 'osize_border'
+    if _l_variant == 10:
+        return 'other_cluster'
     return 'L1'
 
 def allocate_buffer_clusters(np.intp_t num_points):
@@ -223,6 +270,9 @@ cdef class Group:
         elif _height_variant == 8: # the best
             L1 = <np.double_t>border*edges -  node.sum_uniqs
             L2 = <np.double_t>border*oedges - onode.sum_uniqs
+        elif _height_variant == 9:
+            L1 = <np.double_t>border*size -  node.sum_ni_di
+            L2 = <np.double_t>border*osize - onode.sum_ni_di
         else:
             L1 = <np.double_t>edges
             L2 = <np.double_t>oedges
@@ -241,6 +291,23 @@ cdef class Group:
         elif _l_variant == 4: # Flip
             L = L1
             L_side = L2
+        elif _l_variant == 5: # edges_border
+            L2 = border * edges
+            L = L2
+        elif _l_variant == 6: # oedges_border
+            L2 = border * oedges
+            L = L2
+        elif _l_variant == 7: # sum_edges_border
+            L2 = border * (oedges + edges)
+            L = L2
+        elif _l_variant == 8: # edges+1_border
+            L2 = border * (edges+1)
+            L = L2
+        elif _l_variant == 9: # osize_border
+            L2 = border * osize
+            L = L2
+        elif _l_variant == 10: # other_clucter
+            L = L2
         else: # L1
             L = L1 + L2
 
@@ -289,10 +356,20 @@ cdef class Group:
             old_shells = L * variant
             new_form = 1. * size * osize * L_side
         elif _variant == 10:
-            # L * sum(n_i^2 * d_i) <= N_1 * N_2 * L_side
+            # L * sum(n_i^2 * d_i) <= N_1 * N_2 * L_side * border
             variant = node.sum_ni_sq_di
             old_shells = L * variant
             new_form = 1. * size * osize * L_side * border
+        elif _variant == 11: # for uniq_sizes
+            # L * sum(n_i^2 * d_i) <= N_2 * L_side * border
+            variant = node.sum_ni_sq_di
+            old_shells = L * variant
+            new_form = 1. * osize * L_side * border
+        elif _variant == 12: # for uniq_sizes
+            # L * sum(n_i^2 * d_i) <= N_2 * L_side * border
+            variant = node.sum_ni_di
+            old_shells = L * variant
+            new_form = 1. * osize * L_side * border
         else:#######################
             variant = node.sum_reciprocals
             new_form = border * osize * L_side * variant
@@ -360,6 +437,10 @@ cdef class Group:
         # ni^2 * di sum per cluster
         node.sum_ni_sq_di = (pow(size, 2)*v if edges_and_clustering < 0 else node.sum_ni_sq_di) \
                                + (pow(osize, 2)*v if oedges_and_clustering < 0 else onode.sum_ni_sq_di)
+
+        # ni * di sum per cluster
+        node.sum_ni_di = (1.*size*v if edges_and_clustering < 0 else node.sum_ni_di) \
+                               + (1.*osize*v if oedges_and_clustering < 0 else onode.sum_ni_di)
 
 
         n_whole = <np.double_t>(size + osize)

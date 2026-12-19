@@ -32,7 +32,9 @@ from druhg._druhg_label import set_outlier_affects
 # set_reciprocal_variant('sum_weighted_height_dis')
 # set_reciprocal_variant('sum_weighted_height')
 # set_reciprocal_variant('sum_ni_sq')
-set_reciprocal_variant('sum_ni_sq_di')
+# set_reciprocal_variant('sum_ni_sq_di')
+set_reciprocal_variant('sum_ni_sq_flip')
+# set_reciprocal_variant('sum_ni_sq_di_flip')
 
 # set_height_variant('edges')
 # set_height_variant('area')
@@ -41,7 +43,8 @@ set_reciprocal_variant('sum_ni_sq_di')
 # set_height_variant('shell_plus')
 # set_height_variant('uniq_shell')
 # set_height_variant('uniq_shell_plus')
-set_height_variant('uniq_edges') # the best
+# set_height_variant('uniq_edges') # the best
+set_height_variant('uniq_sizes')
 # set_height_variant('none')
 
 # set_l_variant('L1')
@@ -49,9 +52,15 @@ set_height_variant('uniq_edges') # the best
 set_l_variant('one_border')
 # set_l_variant('two_border')
 # set_l_variant('Flip')
+# set_l_variant('edges_border')
+# set_l_variant('oedges_border')
+# set_l_variant('sum_edges_border')
+# set_l_variant('edges+1_border')
+# set_l_variant('osize_border')
+# set_l_variant('other_cluster')
 
-# set_outlier_affects(True)
-set_outlier_affects(False)
+set_outlier_affects(True)
+# set_outlier_affects(False)
 
 
 moons, _ = datasets.make_moons(n_samples=50, noise=0.05)

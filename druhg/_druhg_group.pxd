@@ -30,6 +30,7 @@ cdef struct GroupNode:
     np.double_t sum_weighted_height # L1 * sum (n_i / h_i) >= N_1 * L
     np.double_t sum_ni_sq # ni^2 sum per cluster
     np.double_t sum_ni_sq_di # ni^2 * di sum per cluster
+    np.double_t sum_ni_di # ni * di sum per cluster
 
 cdef class Group:
     cdef:

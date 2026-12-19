@@ -204,15 +204,23 @@ def run():
     print(f'changed {changed} / {len(cases)}')
 
 
-L_VARIANTS = ('L1', 'add_border', 'two_border', 'one_border')
-RECIPROCALS = ('sum_reciprocals', 'sum_reciprocals2', 'sum_weighted_reciprocals')
+L_VARIANTS = (
+    'L1', 'add_border', 'two_border', 'one_border',
+    'edges_border', 'oedges_border',
+    'sum_edges_border', 'edges+1_border', 'osize_border', 'other_cluster',
+)
+HEIGHT_VARIANTS = ('uniq_edges', 'uniq_sizes')
+RECIPROCALS = (
+    'sum_reciprocals', 'sum_reciprocals2', 'sum_weighted_reciprocals',
+    'sum_ni_sq', 'sum_ni_sq_di', 'sum_ni_sq_flip', 'sum_ni_sq_di_flip',
+)
 OUTLIER_FLAGS = (True, False)
-# Current switches in test_druhg.py: one_border, sum_weighted_reciprocals, outlier off.
-DEFAULT_CONFIG = ('one_border', 'sum_weighted_reciprocals', False)
+# Current switches in test_druhg.py: one_border, sum_weighted_reciprocals, uniq_edges, outlier off.
+DEFAULT_CONFIG = ('one_border', 'sum_weighted_reciprocals', 'uniq_edges', False)
 
 
-def _config_tag(l_name, recip, outlier):
-    return f'{l_name} {recip} out={int(outlier)}'
+def _config_tag(l_name, recip, height, outlier):
+    return f'{l_name} {recip} {height} out={int(outlier)}'
 
 
 def _format_metrics(score, show_big=False):
@@ -223,15 +231,16 @@ def _format_metrics(score, show_big=False):
 
 def _configs():
     return [
-        (l_name, recip, outlier)
+        (l_name, recip, height, outlier)
         for l_name in L_VARIANTS
         for recip in RECIPROCALS
+        for height in HEIGHT_VARIANTS
         for outlier in OUTLIER_FLAGS
     ]
 
 
 def run_grid():
-    """Fit every case on the 24-way grid. Height stays ``uniq_edges``.
+    """Fit every case on the formula grid.
 
     One line when every config yields the same labels. Otherwise one line
     per set of configs that share those labels. ``clusters`` is the amount
@@ -239,9 +248,8 @@ def run_grid():
     (``clusters < 0``) across the regular tests. Chameleon and the infinite
     line are reported beside that sum. The closing table is iris ARI and
     how many cases differ from ``one_border`` / ``sum_weighted_reciprocals``
-    / outlier off.
+    / ``uniq_edges`` / outlier off.
     """
-    set_height_variant('uniq_edges')
     cases = list(CASES) + _load_cases()
     configs = _configs()
     differ_from_default = {cfg: 0 for cfg in configs}
@@ -250,26 +258,27 @@ def run_grid():
     watched = ('line5', 'line100', 'chameleon', 'chameleon_q')
     watch_scores = {name: {} for name in watched}
 
-    print('height uniq_edges')
     print(
         'grid l={' + ', '.join(L_VARIANTS) + '}  '
         'reciprocal={' + ', '.join(RECIPROCALS) + '}  '
+        'height={' + ', '.join(HEIGHT_VARIANTS) + '}  '
         'outlier={True, False}'
     )
     for name, builder, kwargs in cases:
         results = []
-        for l_name, recip, outlier in configs:
+        for l_name, recip, height, outlier in configs:
             set_l_variant(l_name)
             set_reciprocal_variant(recip)
+            set_height_variant(height)
             set_outlier_affects(outlier)
             score, labels, _clusters = _fit(builder, kwargs)
-            results.append((l_name, recip, outlier, score, labels, _clusters))
+            results.append((l_name, recip, height, outlier, score, labels, _clusters))
 
         groups = []
         for i, item in enumerate(results):
             placed = False
             for group in groups:
-                if np.array_equal(results[group[0]][4], item[4]):
+                if np.array_equal(results[group[0]][5], item[5]):
                     group.append(i)
                     placed = True
                     break
@@ -278,15 +287,15 @@ def run_grid():
 
         show_big = name.startswith('chameleon')
         if len(groups) == 1:
-            print(f'{name:<16} same  {_format_metrics(results[0][3], show_big)}', flush=True)
+            print(f'{name:<16} same  {_format_metrics(results[0][4], show_big)}', flush=True)
         else:
             print(f'{name:<16} {len(groups)} label groups', flush=True)
             for group in groups:
-                scores = [results[i][3] for i in group]
+                scores = [results[i][4] for i in group]
                 uniform = all(sc[:3] == scores[0][:3] and sc[5] == scores[0][5] for sc in scores)
                 if uniform:
                     members = '; '.join(
-                        _config_tag(*results[i][:3]) for i in group
+                        _config_tag(*results[i][:4]) for i in group
                     )
                     print(
                         f'  {_format_metrics(scores[0], show_big)}  {members}',
@@ -295,57 +304,57 @@ def run_grid():
                 else:
                     for i in group:
                         print(
-                            f'  {_format_metrics(results[i][3], show_big)}  '
-                            f'{_config_tag(*results[i][:3])}',
+                            f'  {_format_metrics(results[i][4], show_big)}  '
+                            f'{_config_tag(*results[i][:4])}',
                             flush=True,
                         )
 
         default_labels = next(
-            item[4] for item in results if item[:3] == DEFAULT_CONFIG
+            item[5] for item in results if item[:4] == DEFAULT_CONFIG
         )
         for item in results:
-            key = item[:3]
-            if not np.array_equal(item[4], default_labels):
+            key = item[:4]
+            if not np.array_equal(item[5], default_labels):
                 differ_from_default[key] += 1
-            if name == 'iris' and item[3][3] is not None:
-                iris_ari[key] = item[3][3]
+            if name == 'iris' and item[4][3] is not None:
+                iris_ari[key] = item[4][3]
             if name in watch_scores:
-                watch_scores[name][key] = item[3]
+                watch_scores[name][key] = item[4]
             if not name.startswith('chameleon'):
-                overall[key] += item[3][2]
+                overall[key] += item[4][2]
 
     print()
     print(
         'summary vs default '
-        + ' / '.join((DEFAULT_CONFIG[0], DEFAULT_CONFIG[1], f'outlier {DEFAULT_CONFIG[2]}'))
+        + ' / '.join((DEFAULT_CONFIG[0], DEFAULT_CONFIG[1], DEFAULT_CONFIG[2], f'outlier {DEFAULT_CONFIG[3]}'))
     )
     print('overall = sides that clusterized on the regular tests, chameleon excluded')
-    print(f'{"l":<12} {"reciprocal":<28} {"out":>5} {"iris_ari":>8} {"differ":>7} {"overall":>8}')
-    for l_name, recip, outlier in configs:
-        ari = iris_ari.get((l_name, recip, outlier))
+    print(f'{"l":<12} {"reciprocal":<22} {"height":<12} {"out":>5} {"iris_ari":>8} {"differ":>7} {"overall":>8}')
+    for l_name, recip, height, outlier in configs:
+        ari = iris_ari.get((l_name, recip, height, outlier))
         ari_s = '     n/a' if ari is None else f'{ari:8.3f}'
-        n_differ = differ_from_default[(l_name, recip, outlier)]
+        n_differ = differ_from_default[(l_name, recip, height, outlier)]
         print(
-            f'{l_name:<12} {recip:<28} {str(outlier):>5} {ari_s} {n_differ:7d} '
-            f'{overall[(l_name, recip, outlier)]:8d}'
+            f'{l_name:<12} {recip:<22} {height:<12} {str(outlier):>5} {ari_s} {n_differ:7d} '
+            f'{overall[(l_name, recip, height, outlier)]:8d}'
         )
 
     print()
     print('clusterisation during the run  (sides with clusters < 0; lower is leaner for the same labels)')
     print('overall sums that count on the regular tests. big = final clusters larger than 500 points')
     print(
-        f'{"l":<12} {"reciprocal":<28} {"out":>5} '
+        f'{"l":<12} {"reciprocal":<22} {"height":<12} {"out":>5} '
         f'{"line5":>6} {"line100":>7} {"cham":>6} {"cham_big":>8} '
         f'{"cham_q":>6} {"q_big":>6} {"overall":>8}'
     )
     for cfg in configs:
-        l_name, recip, outlier = cfg
+        l_name, recip, height, outlier = cfg
         line5 = watch_scores['line5'][cfg][2]
         line100 = watch_scores['line100'][cfg][2]
         cham = watch_scores['chameleon'][cfg]
         cham_q = watch_scores['chameleon_q'][cfg]
         print(
-            f'{l_name:<12} {recip:<28} {str(outlier):>5} '
+            f'{l_name:<12} {recip:<22} {height:<12} {str(outlier):>5} '
             f'{line5:6d} {line100:7d} {cham[2]:6d} {cham[5]:8d} '
             f'{cham_q[2]:6d} {cham_q[5]:6d} {overall[cfg]:8d}'
         )
@@ -360,28 +369,28 @@ def run_infinite_line():
     Columns are clusters/outliers/clusterisation at each length. A formula
     that absorbs the line makes clusterisation grow with the length.
     """
-    set_height_variant('uniq_edges')
     configs = _configs()
     kwargs_for = {
         n: dict(max_ranking=50, limitL=1, limitH=n, do_edges=True)
         for n in INFINITE_LENGTHS
     }
     print()
-    print('infinite line  unit spacing  height uniq_edges')
+    print('infinite line  unit spacing')
     print('cells are clusters/outliers/clusterisation')
-    header = f'{"l":<12} {"reciprocal":<28} {"out":>5}'
+    header = f'{"l":<12} {"reciprocal":<22} {"height":<12} {"out":>5}'
     for n in INFINITE_LENGTHS:
         header += f' {("n="+str(n)):>14}'
     print(header)
-    for l_name, recip, outlier in configs:
+    for l_name, recip, height, outlier in configs:
         set_l_variant(l_name)
         set_reciprocal_variant(recip)
+        set_height_variant(height)
         set_outlier_affects(outlier)
         cells = []
         for n in INFINITE_LENGTHS:
             score, _labels, _clusters = _fit(_line(n), kwargs_for[n])
             cells.append(f'{score[0]}/{score[1]}/{score[2]}')
-        row = f'{l_name:<12} {recip:<28} {str(outlier):>5}'
+        row = f'{l_name:<12} {recip:<22} {height:<12} {str(outlier):>5}'
         for cell in cells:
             row += f' {cell:>14}'
         print(row, flush=True)
