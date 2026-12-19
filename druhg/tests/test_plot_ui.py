@@ -62,7 +62,7 @@ def test_interactive_plot_has_value_graph_without_values_slider():
         texts = [t.get_text() for t in axvals.texts]
         pct = 100. * dr.num_pure_edges_ / (len(X) - 1)
         assert any('Pure' in text and str(dr.num_pure_edges_) in text and '%.1f%%' % pct in text for text in texts)
-        assert any(text == str(dr.num_bulks_) for text in texts)
+        assert any(text == 'Bulks\n%d\n' % dr.num_bulks_ for text in texts)
         assert axvals.patches
         assert axvals.spines['top'].get_visible() is False
         assert axvals.spines['right'].get_visible() is False

@@ -732,9 +732,9 @@ class ClusterTree(object):
                         horizontalalignment='center', verticalalignment='center',
                         fontsize=9, weight='ultralight', alpha=0.9, clip_on=True)
             if self._num_bulks is not None:
-                axvals.text(n_pure - 0.5, 0.92, str(int(self._num_bulks)),
+                axvals.text(n_pure - 0.5, 0.5, 'Bulks\n%d\n' % int(self._num_bulks),
                             transform=trans,
-                            horizontalalignment='left', verticalalignment='top',
+                            horizontalalignment='left', verticalalignment='center',
                             fontsize=9, weight='ultralight', alpha=0.9, clip_on=False)
 
         axbtn.set_axis_off()
