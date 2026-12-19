@@ -115,7 +115,6 @@ cdef class UniversalReciprocity (object):
         np.double_t t_last_progress
         np.intp_t n_pure_edges
         np.intp_t n_bulks
-        bint pure_phase_done
         bint interrupted
         object interrupt_reason
 
@@ -179,9 +178,8 @@ cdef class UniversalReciprocity (object):
         self.interrupt_reason = None
         self.t0 = 0.
         self.t_last_progress = 0.
-        self.n_pure_edges = 0
+        self.n_pure_edges = -1
         self.n_bulks = -1
-        self.pure_phase_done = 0
 
         self.cluster_uf = UnionFind(self.num_points, buffer_uf, buffer_fast)
         self.cluster_uf.nullify()
@@ -261,7 +259,7 @@ cdef class UniversalReciprocity (object):
         self.result_values_arr[self.result_edges] = -1
 
     cdef void _finish_mst(self, np.intp_t edge_cases) except *:
-        if not self.pure_phase_done:
+        if self.n_pure_edges < 0:
             self.n_pure_edges = self.result_edges
         self.log.finish_mst(
             self.interrupted, self.interrupt_reason,
@@ -708,7 +706,6 @@ cdef class UniversalReciprocity (object):
                     continue
 
         self.n_pure_edges = self.result_edges
-        self.pure_phase_done = 1
 
         if self.result_edges >= self.num_points - 1:
             self.n_bulks = 1
