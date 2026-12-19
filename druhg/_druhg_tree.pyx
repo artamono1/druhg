@@ -113,6 +113,8 @@ cdef class UniversalReciprocity (object):
         np.double_t t0
         np.double_t progress_interval
         np.double_t t_last_progress
+        np.intp_t n_pure_edges
+        np.intp_t n_bulks
         bint interrupted
         object interrupt_reason
 
@@ -176,6 +178,8 @@ cdef class UniversalReciprocity (object):
         self.interrupt_reason = None
         self.t0 = 0.
         self.t_last_progress = 0.
+        self.n_pure_edges = -1
+        self.n_bulks = -1
 
         self.cluster_uf = UnionFind(self.num_points, buffer_uf, buffer_fast)
         self.cluster_uf.nullify()
@@ -209,6 +213,12 @@ cdef class UniversalReciprocity (object):
 
     cpdef np.intp_t get_num_edges(self): # Small k-nn can result in missing edges
         return self.result_edges
+
+    cpdef np.intp_t get_num_pure_edges(self):
+        return self.n_pure_edges
+
+    cpdef np.intp_t get_num_bulks(self):
+        return self.n_bulks
 
     cpdef object get_interrupt_reason(self):
         return self.interrupt_reason
@@ -249,6 +259,8 @@ cdef class UniversalReciprocity (object):
         self.result_values_arr[self.result_edges] = -1
 
     cdef void _finish_mst(self, np.intp_t edge_cases) except *:
+        if self.n_pure_edges < 0:
+            self.n_pure_edges = self.result_edges
         self.log.finish_mst(
             self.interrupted, self.interrupt_reason,
             self._target_heap_count(),
@@ -693,7 +705,10 @@ cdef class UniversalReciprocity (object):
                     i += 1  # need to relaunch same index
                     continue
 
+        self.n_pure_edges = self.result_edges
+
         if self.result_edges >= self.num_points - 1:
+            self.n_bulks = 1
             self.log.info('Two subjects only')
             return edge_cases
         if warn > 0:
@@ -725,6 +740,7 @@ cdef class UniversalReciprocity (object):
             if self.bulk_borders[bulk] is not None and self.bulk_uf.parent[bulk] == 0:
                 self.bulk_sizes_heap.append_unsorted(self.bulk_size[bulk], bulk)
         self.bulk_sizes_heap.heapify()
+        self.n_bulks = self.bulk_sizes_heap.size
         self.log.info(f'MSTree: {self.bulk_sizes_heap.size} bulks, {self.result_edges:.0f} pure edges {100.*self.result_edges/self.num_points:.2f}%. Continue with branch connections.')
 
 #### Main loop.

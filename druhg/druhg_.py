@@ -43,6 +43,7 @@ Buffer = Enum('Buffer', [
     ('DATA0', 50), ('DATA1', 51),
     ('OUTPUT', 100), ('MST', 101), ('RANKS', 102),
     ('INTERRUPTED', 103),
+    ('MST_TIME', 104), ('PURE_EDGES', 105), ('N_BULKS', 106),
 ])
 
 
@@ -396,17 +397,22 @@ def druhg(X, max_ranking=16,
     buffers = _allocate_if_needed(buffers, size, do_edges, do_labeling)
 
     ur = None
+    mst_elapsed = None
     try:
         tree, algo_code = _tune_treealgo(X, metric, algorithm, leaf_size, p=p, **kwargs)
-        ur = UniversalReciprocity(algo_code, tree,
-                                  buffers[Buffer.UNIONFIND.value], buffers[Buffer.UNIONFIND_FAST.value],
-                                  buffers[Buffer.VALUES.value],
-                                  max_neighbors_search=max_ranking, metric=metric,
-                                  leaf_size=leaf_size // 3, n_jobs=core_n_jobs,
-                                  buffer_ranks=buffers[Buffer.RANKS.value],
-                                  buffer_edgepairs=buffers[Buffer.MST.value],
-                                  progress_interval=progress_interval,
-                                  **kwargs)
+        mst_t0 = time.perf_counter()
+        try:
+            ur = UniversalReciprocity(algo_code, tree,
+                                      buffers[Buffer.UNIONFIND.value], buffers[Buffer.UNIONFIND_FAST.value],
+                                      buffers[Buffer.VALUES.value],
+                                      max_neighbors_search=max_ranking, metric=metric,
+                                      leaf_size=leaf_size // 3, n_jobs=core_n_jobs,
+                                      buffer_ranks=buffers[Buffer.RANKS.value],
+                                      buffer_edgepairs=buffers[Buffer.MST.value],
+                                      progress_interval=progress_interval,
+                                      **kwargs)
+        finally:
+            mst_elapsed = time.perf_counter() - mst_t0
     except KeyboardInterrupt:
         logger.warning(
             'MSTree: interruption started (KeyboardInterrupt) before the spanning tree was built.')
@@ -414,9 +420,16 @@ def druhg(X, max_ranking=16,
     if ur is not None:
         num_edges = ur.get_num_edges()
         buffers[Buffer.INTERRUPTED.value] = ur.get_interrupt_reason()
+        buffers[Buffer.MST_TIME.value] = mst_elapsed
+        buffers[Buffer.PURE_EDGES.value] = ur.get_num_pure_edges()
+        n_bulks = ur.get_num_bulks()
+        buffers[Buffer.N_BULKS.value] = None if n_bulks < 0 else n_bulks
     else:
         num_edges = 0
         buffers[Buffer.INTERRUPTED.value] = 'KeyboardInterrupt'
+        buffers[Buffer.MST_TIME.value] = mst_elapsed
+        buffers[Buffer.PURE_EDGES.value] = 0
+        buffers[Buffer.N_BULKS.value] = None
         logger.warning(
             'MSTree: interruption result: 0 of %s edges. '
             'Spanning tree was not built.',
@@ -698,6 +711,9 @@ class DRUHG(BaseEstimator, ClusterMixin):
         self.linkage_ = None
         self.interrupted_ = False
         self.interrupt_reason_ = None
+        self.mst_time_ = None
+        self.num_pure_edges_ = 0
+        self.num_bulks_ = None
 
     def _store_tree_result(self, buffers, num_edges):
         self.buffers_ = buffers
@@ -709,6 +725,13 @@ class DRUHG(BaseEstimator, ClusterMixin):
         self.mst_ = buffers[Buffer.MST.value]
         self.linkage_ = None
         self.labels_ = buffers[Buffer.LABELS.value]
+        self._store_mst_stats(buffers)
+
+    def _store_mst_stats(self, buffers):
+        self.mst_time_ = buffers.get(Buffer.MST_TIME.value)
+        pure = buffers.get(Buffer.PURE_EDGES.value)
+        self.num_pure_edges_ = 0 if pure is None else int(pure)
+        self.num_bulks_ = buffers.get(Buffer.N_BULKS.value)
 
     def fit_tree(self, X, y=None):
         """Build the DRUHG spanning tree only.
@@ -981,6 +1004,7 @@ class DRUHG(BaseEstimator, ClusterMixin):
             do_labeling=False,
             buffers=self.buffers_,
             **params)
+        self._store_mst_stats(self.buffers_)
 
         self.new_data_ = self.buffers_[Buffer.OUTPUT.value]
         self.buffers_[Buffer.DATA1.value] = self.buffers_[Buffer.DATA0.value]
@@ -994,6 +1018,7 @@ class DRUHG(BaseEstimator, ClusterMixin):
         params.update(kwargs)
 
         self.buffers_, self.num_edges_ = druhg(XX, do_labeling=False, **params)
+        self._store_mst_stats(self.buffers_)
         self.new_data_ = self.buffers_[Buffer.OUTPUT.value]
         return self
 
@@ -1029,6 +1054,9 @@ class DRUHG(BaseEstimator, ClusterMixin):
             self.buffers_[Buffer.CLUSTERS.value],
             self.mst_,
             self.num_edges_,
+            mst_time=self.mst_time_,
+            num_pure_edges=self.num_pure_edges_,
+            num_bulks=self.num_bulks_,
         )
 
     def plot(self, static_labels=None, axis=None, **kwargs):
@@ -1044,4 +1072,7 @@ class DRUHG(BaseEstimator, ClusterMixin):
             self.buffers_[Buffer.CLUSTERS.value],
             self.mst_,
             self.num_edges_,
+            mst_time=self.mst_time_,
+            num_pure_edges=self.num_pure_edges_,
+            num_bulks=self.num_bulks_,
         ).plot(static_labels=static_labels, axis=axis, **kwargs)

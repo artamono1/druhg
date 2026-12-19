@@ -36,7 +36,8 @@ class UF(object): # shadows _druhg_unionfind
 class ClusterTree(object):
     def __init__(self, uf_arr, data_arr, values_arr=None, sizes_arr=None, clusters_arr=None, mst_pairs=None,
                  num_edges_=0,
-                 interactive=False):
+                 interactive=False,
+                 mst_time=None, num_pure_edges=0, num_bulks=None):
         self._U = UF(uf_arr, len(data_arr))
         self._raw_data = data_arr
         self._values_arr = [-1., 0] if values_arr is None else values_arr
@@ -44,6 +45,9 @@ class ClusterTree(object):
         self._num_edges = num_edges_ if num_edges_ > 0 else len(uf_arr)//2 - 1
         self._sizes_arr = sizes_arr
         self._clusters_arr = clusters_arr
+        self._mst_time = mst_time
+        self._num_pure_edges = 0 if num_pure_edges is None else int(num_pure_edges)
+        self._num_bulks = num_bulks
 
         self._static_labels = None
 
@@ -67,8 +71,10 @@ class ClusterTree(object):
         self.outlier_color_ = None
         self._timer_text = None
 
-        self.dis_slider = None
         self.qty_slider = None
+        self._stats_text = None
+        self._stats_artists = []
+        self._run_visible = False
         self._last_drawn = None
         self._plot_timer = None
         self._plot_busy = False
@@ -335,6 +341,38 @@ class ClusterTree(object):
 
         return self.node_colors_, self.core_colors_
 
+    def _hint_text(self, ind, range_):
+        pc, point_depth, outlier_pc = self.get_cluster(ind, np.inf, range_)
+        clustered = pc >= 0
+        if not clustered:
+            pc = outlier_pc
+
+        status = 'clustered' if clustered else 'outlier'
+        lines = ['point %d · %s' % (ind, status)]
+
+        joined = None
+        parent = self._U.parent[ind]
+        if self._has_values_arr and parent != 0:
+            joined = self._values_arr[parent - self._U.get_offset()]
+
+        if pc >= 0:
+            point_bits = []
+            if joined is not None:
+                point_bits.append('joined {:.4f}'.format(joined))
+            if clustered:
+                point_bits.append('depth %d/%d' % (point_depth, self.clusters_depth_[pc]))
+            if point_bits:
+                lines.append(' · '.join(point_bits))
+            lines.append('')
+            kind = 'cluster' if clustered else 'group'
+            lines.append('%s %d · %d points' % (kind, pc, self._sizes_arr[pc]))
+            if self._has_values_arr:
+                lines.append('formed {:.4f}'.format(self._values_arr[pc]))
+        elif joined is not None:
+            lines.append('joined {:.4f}'.format(joined))
+
+        return '\n'.join(lines)
+
     def on_pick(self, event):
         annotation_visible = self.annotation_.get_visible()
 
@@ -351,37 +389,8 @@ class ClusterTree(object):
                 point_loc = self.scat_.get_offsets()[annotation_index['ind'][0]]
                 self.annotation_.xy = point_loc
                 ind = annotation_index['ind'][0]
-                pc, point_depth, outlier_pc = self.get_cluster(ind, self._values_arr[int(self.dis_slider.val)]*1.0001, self.qty_slider.val)
-                ss = -1
-                cl = -1
-                dis = -1.
-                text_label = ''
-                if pc >= 0:
-                    text_label += 'label:'
-                else:
-                    pc = outlier_pc
-                    text_label += 'outlier:'
-                ss = self._sizes_arr[pc]
-                cl = -self._clusters_arr[pc]
-                cluster_depth = self.clusters_depth_[pc]
-                if self._has_values_arr:
-                    dis = self._values_arr[pc]
-                    val = self._values_arr[self._U.parent[ind] - self._U.get_offset()]
-
-                text_label += str(pc) \
-                            + '\n #' + str(ss)
-                # text_label += '\n parts: ' + str(cl)
-                text_label += '\n depth: ' + str(cluster_depth) \
-                            + '\n  dis: {:.4f}'.format(dis) \
-                            + '\n   ' + str(point_depth) + '↕' + ' xx%' \
-                            + '\n  dis: {:.4f}'.format(val) \
-                            + '\nid: '+ str(ind)
-
-                text_label += '\n' + '{:.0f}'.format(self.clusters_cumsum_heights_[pc])+ '  {:.2f}'.format(self.clusters_cumsum_edges_[pc])
-                text_label += '\n' + '{:.2f}'.format(self.clusters_sum_edges_[pc])
-
-
-                self.annotation_.set_text(text_label)
+                range_ = self.qty_slider.val if self.qty_slider is not None else [0, np.inf]
+                self.annotation_.set_text(self._hint_text(ind, range_))
                 self.annotation_.set_visible(True)
                 self.fig.canvas.draw_idle()
                 return
@@ -391,33 +400,41 @@ class ClusterTree(object):
 
 
     def on_key_press(self, event):
-        if event.key == 'left' and self.dis_slider.val > 0:
-            self.dis_slider.set_val(self.dis_slider.val - 1)
-        elif event.key == 'right' and self.dis_slider.val < self.dis_slider.valmax:
-            self.dis_slider.set_val(self.dis_slider.val + 1)
-
+        if self.qty_slider is None:
+            return
         v1, v2 = self.qty_slider.val
+        num_points = len(self._raw_data)
         if event.key == 'up' and v1+1 < v2:
             self.qty_slider.set_val([v1+1, v2])
         elif event.key == 'down' and v2 > 0:
             self.qty_slider.set_val([v1 - 1, v2])
-        elif event.key == 'shift+up' and v1 < self.dis_slider.valmax:
+        elif event.key == 'shift+up' and v2 < num_points:
             self.qty_slider.set_val([v1, v2 + 1])
         elif event.key == 'shift+down' and v1+1 < v2:
             self.qty_slider.set_val([v1, v2-1])
 
     def _apply(self, event):
+        if not self._run_visible:
+            return
         if self._plot_timer is not None:
             self._plot_timer.stop()
         self._plot_pending = False
-        axbtn = self.axs[1, 1]
-        axbtn.set_visible(False)
+        self._set_run_visible(False)
         self.update_plot(None)
         self.fig.canvas.draw_idle()
         self.fig.canvas.flush_events()
 
     def _live_plot_enabled(self):
-        return self.btn_apply is None or not self.axs[1, 1].get_visible()
+        return self.btn_apply is None or not self._run_visible
+
+    def _set_run_visible(self, visible):
+        self._run_visible = bool(visible)
+        if self.btn_apply is None:
+            return
+        self.btn_apply.label.set_visible(self._run_visible)
+        self.btn_apply.ax.patch.set_visible(self._run_visible)
+        for artist in self._stats_artists:
+            artist.set_visible(not self._run_visible)
 
     def _redraw_axes(self, *axes):
         """Redraw slider axes without touching the main scatter plot."""
@@ -467,7 +484,7 @@ class ClusterTree(object):
                 self._plot_timer.start()
 
     def _on_slider_release(self, event):
-        if self.fig is None or event.inaxes not in (self.axs[0, 1], self.axs[1, 0]):
+        if self.fig is None or event.inaxes != self.axs[0, 1]:
             return
         if self._plot_timer is not None:
             self._plot_timer.stop()
@@ -494,30 +511,13 @@ class ClusterTree(object):
         self._redraw_axes(self.axs[0, 1])
         self._request_plot_update()
 
-    def update_dis_slider(self, val):
-        num_points = len(self._raw_data)
-
-        dis = self._values_arr[int(self.dis_slider.val)]
-        self.dis_slider.valtext.set_text("{:.4f}".format(dis))
-        self.dis_slider.poly.set(xy=[self.dis_slider.val, 0.], height=2., width=(num_points - self.dis_slider.val + 1))
-
-        if val is None:
-            return
-        self._redraw_axes(self.axs[1, 0])
-        self._request_plot_update()
-
     def update_plot(self, val):
         # axis.cla()
         axmain = self.axs[0, 0]
-        axbtn = self.axs[1, 1]
         now = datetime.datetime.now()
 
-        if self.dis_slider is None:
-            dis = np.inf
-            dis_key = None
-        else:
-            dis_key = int(self.dis_slider.val)
-            dis = self._values_arr[dis_key] * 1.0001
+        dis = np.inf
+        dis_key = None
 
         if self.qty_slider is None:
             range_ = [0, np.inf]
@@ -575,8 +575,9 @@ class ClusterTree(object):
                                                verticalalignment='top', horizontalalignment='left')
             else:
                 self._timer_text.set_text(f'{td.total_seconds():.3f}' + " sec")
-        if self.scat_ is not None and self.btn_apply is not None and not axbtn.get_visible():
-            axbtn.set_visible(td.total_seconds() >= 3)
+        if self.scat_ is not None and self.btn_apply is not None and not self._run_visible:
+            if td.total_seconds() >= 3:
+                self._set_run_visible(True)
 
     def plot(self, static_labels=None, axis=None, interactive=True,
              node_size=40, node_color=None,
@@ -623,7 +624,8 @@ class ClusterTree(object):
         try:
             logging.getLogger('matplotlib').setLevel(logging.WARNING)
             import matplotlib.pyplot as plt
-            from matplotlib.widgets import Slider, Button, RangeSlider
+            from matplotlib.widgets import Button, RangeSlider
+            from matplotlib.transforms import blended_transform_factory
             import matplotlib.colors as Colors
         except ImportError:
             raise ImportError('You must install the matplotlib library to plot cluster tree.')
@@ -655,6 +657,9 @@ class ClusterTree(object):
         self.fig = None
         self.axs = np.array([[None, None],[None,None]])
         self.btn_apply = None
+        self._stats_text = None
+        self._stats_artists = []
+        self._run_visible = False
 
         self._last_drawn = None
 
@@ -669,7 +674,7 @@ class ClusterTree(object):
             axmain.set_axis_off()
             self.axs[0, 0] = axmain
         else:
-            self.fig, self.axs = plt.subplots(2, 2, width_ratios=[0.9, 0.1], height_ratios=[0.95, 0.05])
+            self.fig, self.axs = plt.subplots(2, 2, width_ratios=[0.82, 0.18], height_ratios=[0.86, 0.14])
             axmain = self.axs[0, 0]
 
         self.outlier_color_ = axmain.get_facecolor()
@@ -697,7 +702,7 @@ class ClusterTree(object):
             return axmain
 
         # dynamic with sliders
-        # рисуем полотно и выводим два слайдера
+        # рисуем полотно и выводим слайдер количества
         # выводить статы по времени отрисовки
         #   если время превышает, то выводить кнопку Run и выводить только при её нажатии
         axvals = self.axs[1, 0]
@@ -709,22 +714,46 @@ class ClusterTree(object):
         if self._has_values_arr:
             _num_edges = self._num_edges
         axvals.plot(self._values_arr[:_num_edges], scaley='log', color=self.outlier_color_)
+        axvals.set_xticks([])
+        axvals.tick_params(axis='y', labelsize=7)
+        axvals.spines['top'].set_visible(False)
+        axvals.spines['right'].set_visible(False)
+        axvals.spines['bottom'].set_visible(False)
 
-        self.dis_slider = Slider(axvals, 'Values', valmin=0, valmax=_num_edges-1,
-                            valstep=1.,
-                            valinit=_num_edges-1,
-                            color=(self.outlier_color_[0],self.outlier_color_[1],self.outlier_color_[2], 0.2),
-                            track_color=(0.5, 0.5, 0.5, 0.05),
-                            handle_style={"": "|", "size": 30},
-                        )
-        if self._num_edges + 1 != num_points:
-            _plural = "s" if num_points - self._num_edges - 1 > 1 else ""
-            axvals.text(0.5, 0.5, "missing "+ str(num_points - self._num_edges - 1) + " edge"+_plural,
-                        transform=axvals.transAxes,
-                        horizontalalignment='center', verticalalignment='center_baseline',
-                        weight="ultralight",
-                        alpha=0.7)
+        n_pure = min(max(self._num_pure_edges, 0), max(_num_edges, 0))
+        if n_pure > 0:
+            axvals.axvspan(-0.5, n_pure - 0.5, facecolor=self.outlier_color_, alpha=0.06,
+                           linewidth=0, edgecolor='none', zorder=0)
+            trans = blended_transform_factory(axvals.transData, axvals.transAxes)
+            total_edges = max(num_points - 1, 1)
+            pct = 100. * n_pure / total_edges
+            axvals.text((n_pure - 1) / 2., 0.5, 'Pure\n%d\n%.1f%%' % (n_pure, pct),
+                        transform=trans,
+                        horizontalalignment='center', verticalalignment='center',
+                        fontsize=9, weight='ultralight', alpha=0.9, clip_on=True)
+            if self._num_bulks is not None:
+                axvals.text(n_pure - 0.5, 0.5, 'Bulks\n%d\n' % int(self._num_bulks),
+                            transform=trans,
+                            horizontalalignment='left', verticalalignment='center',
+                            fontsize=9, weight='ultralight', alpha=0.9, clip_on=False)
 
+        axbtn.set_axis_off()
+        missing = num_points - self._num_edges - 1
+        lines = []
+        if missing <= 0:
+            lines.append('Full')
+        if self._mst_time is not None:
+            lines.append('%.3f s' % float(self._mst_time))
+        if missing > 0:
+            _plural = 's' if missing > 1 else ''
+            lines.append('missing %d edge%s' % (missing, _plural))
+        self._stats_text = axbtn.text(0.0, 0.5, '\n'.join(lines),
+                                      transform=axbtn.transAxes,
+                                      horizontalalignment='left', verticalalignment='center',
+                                      fontsize=9, weight='ultralight', alpha=0.9,
+                                      linespacing=1.0)
+        self._stats_artists = [self._stats_text]
+        self.fig.subplots_adjust(wspace=0.04)
 
         axqty.plot(slider_sizes_bg, range(0, len(slider_sizes_bg)), 'k_', scalex='log', color=self.outlier_color_)
         self.qty_slider = RangeSlider(axqty, "Qty", valmin=0, valmax=num_points,
@@ -736,12 +765,11 @@ class ClusterTree(object):
 
         self.btn_apply = Button(axbtn, 'Run', color='gray', hovercolor='green')
         self.btn_apply.on_clicked(self._apply)
-        axbtn.set_visible(False)
+        axbtn.set_axis_off()
+        self._set_run_visible(False)
 
         self.qty_slider.on_changed(self.update_qty_slider)
-        self.dis_slider.on_changed(self.update_dis_slider)
         self.qty_slider.drawon = False
-        self.dis_slider.drawon = False
 
         self._plot_busy = False
         self._plot_pending = False
@@ -759,7 +787,6 @@ class ClusterTree(object):
         self._release_cid = self.fig.canvas.mpl_connect('button_release_event', self._on_slider_release)
 
         # init
-        self.update_dis_slider(None)
         self.update_qty_slider(None)
         self.update_plot(None)
 
