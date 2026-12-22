@@ -15,7 +15,19 @@ cimport numpy as np
 cdef set_precision(np.double_t prec)
 
 cdef struct GroupNode:
-    np.double_t sum_reciprocals  # 1 / di sum per linked
+    np.double_t sum_reciprocals  # 1 / di sum per linked edge
+    np.double_t sum_uniqs  # di sum per linked edge
+    np.double_t sum_ni_sq  # ni^2 sum per cluster
+    np.double_t sum_ni_sq_di  # ni^2 * di sum per cluster
+    np.double_t sum_nidi_sq  # (ni*di)^2 sum per cluster
+    np.double_t sum_ni_di  # ni * di sum per cluster
+    np.double_t cumsum_layers  # non cluster layers sum
+    np.double_t cumsum_layers_heights
+    np.double_t cumsum_layers_edges
+    np.double_t cumsum_ni_di_hi_clusters  # ni * di * Δhi sum per cluster
+    np.double_t cumsum_ni_sq_di_hi_clusters  # ni^2 * di * Δhi sum per cluster
+    np.double_t cumsum_nidi_sq_hi_clusters  # (ni * di)^2 * Δhi sum per cluster
+    np.double_t cumsum_ni_sq_di_sumv_clusters  # ni^2 * di * sum_v sum per cluster
 
 cdef class Group:
     cdef:

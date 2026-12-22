@@ -98,7 +98,7 @@ cdef class Clusterizer:
             np.double_t v, limit = 0.
 
         data_dict = {}
-        outlier = GroupNode(0)  # stub, values are ignored
+        outlier = GroupNode(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)  # stub, values are ignored
 
         logger = logging.getLogger(__package__)
 
@@ -120,7 +120,27 @@ cdef class Clusterizer:
 
             if y_size != 0:  # same as y_size == 1
                 self.ret_clusters[p] = 1
-                data_dict[p] = GroupNode(sum_reciprocals=1. / v if v != 0. else 0.)
+                # A pair is two clustered points of size 1.
+                # Reciprocal: 1/v. Uniqs: v.
+                # ni^2: 2. ni^2 * d and ni * d: 2v. (ni*d)^2: 2v^2.
+                # Layers: 2. Layer heights and layer edges: 2v.
+                # Cluster height sums start from the same pair terms.
+                pair_sum = 1. / v if v != 0. else 0.
+                data_dict[p] = GroupNode(
+                    sum_reciprocals=pair_sum,
+                    sum_uniqs=v,
+                    sum_ni_sq=2.,
+                    sum_ni_sq_di=2. * v,
+                    sum_nidi_sq=2. * v * v,
+                    sum_ni_di=2. * v,
+                    cumsum_layers=2.,
+                    cumsum_layers_heights=2. * v,
+                    cumsum_layers_edges=2. * v,
+                    cumsum_ni_di_hi_clusters=2. * v,
+                    cumsum_ni_sq_di_hi_clusters=2. * v,
+                    cumsum_nidi_sq_hi_clusters=2. * v * v,
+                    cumsum_ni_sq_di_sumv_clusters=2. * v * v,
+                )
 
         logger.info('Labeling: %s nodes allocated', len(data_dict))
 
