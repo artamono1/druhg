@@ -24,6 +24,27 @@ _palette = [(0.00784313725490196, 0.24313725490196078, 1.0),
 ]
 
 
+# Quantity slider scale is log10(qty) ** power.
+# 1 is a pure logarithm, bigger values give more room to the big quantities.
+_QTY_SCALE_POWER = 1.5
+
+
+def _qty_range_slider(ax, positions, **kwargs):
+    """RangeSlider over `positions`, where the first and the last ones mean 'off'."""
+    from matplotlib.widgets import RangeSlider
+
+    class QtyRangeSlider(RangeSlider):
+        # Each handle can only reach the 'off' position of its own end.
+        def _min_in_bounds(self, val):
+            return super()._min_in_bounds(min(val, positions[-2]))
+
+        def _max_in_bounds(self, val):
+            return super()._max_in_bounds(max(val, positions[1]))
+
+    return QtyRangeSlider(ax, "Qty", valmin=positions[0], valmax=positions[-1],
+                          valstep=positions, orientation="vertical", **kwargs)
+
+
 class UF(object): # shadows _druhg_unionfind
     def __init__(self, parents_arr, size):
         self.parent = parents_arr
@@ -70,8 +91,11 @@ class ClusterTree(object):
         self.annotation_ = None
         self.outlier_color_ = None
         self._timer_text = None
+        self._num_labels = 0
+        self._num_unlabeled = 0
 
         self.qty_slider = None
+        self._qty_pos = None
         self._stats_text = None
         self._stats_artists = []
         self._run_visible = False
@@ -304,7 +328,9 @@ class ClusterTree(object):
         pal = self.clusters_pallete_
         depths = self.clusters_depth_
 
-        clustered = np.flatnonzero(ret_index > 0)
+        clustered = np.flatnonzero(ret_index >= 0)
+        self._num_labels = len(np.unique(ret_index[clustered]))
+        self._num_unlabeled = len(ret_index) - clustered.size
         if clustered.size:
             pc = ret_index[clustered]
             color = pal[pc]
@@ -320,7 +346,7 @@ class ClusterTree(object):
                 self.core_colors_[clustered, :3] = np.clip(1. - ccoef[:, None] * (1. - core[:3]), 0., 1.)
                 self.core_colors_[clustered, 3] = core[3]
 
-        outliers = np.flatnonzero(ret_index <= 0)
+        outliers = np.flatnonzero(ret_index < 0)
         if outliers.size:
             color = np.asarray(self.outlier_color_, dtype=np.double)
             out_pc = ret_outlier[outliers]
@@ -389,7 +415,7 @@ class ClusterTree(object):
                 point_loc = self.scat_.get_offsets()[annotation_index['ind'][0]]
                 self.annotation_.xy = point_loc
                 ind = annotation_index['ind'][0]
-                range_ = self.qty_slider.val if self.qty_slider is not None else [0, np.inf]
+                range_ = self._qty_range()
                 self.annotation_.set_text(self._hint_text(ind, range_))
                 self.annotation_.set_visible(True)
                 self.fig.canvas.draw_idle()
@@ -399,19 +425,81 @@ class ClusterTree(object):
             self.fig.canvas.draw_idle()
 
 
+    def _set_qty_positions(self):
+        """Log scale of the quantity slider: 0 is 'off', 1..N are quantities, N+1 is 'off'."""
+        num_points = len(self._raw_data)
+        scale = np.log10(np.arange(1, num_points + 1)) ** _QTY_SCALE_POWER
+        span = scale[-1]
+        pad = max(0.08 * span, 0.1)
+        self._qty_pos = np.concatenate(([-pad], scale, [span + pad]))
+
+    def _qty_index(self):
+        """Indices of both handles in `_qty_pos`."""
+        v1, v2 = self.qty_slider.val
+        return int(np.argmin(np.abs(self._qty_pos - v1))), int(np.argmin(np.abs(self._qty_pos - v2)))
+
+    def _qty_range(self):
+        """Selected cluster sizes. A switched off limit spans to 0 or to the number of points."""
+        if self.qty_slider is None:
+            return 0, np.inf
+        i1, i2 = self._qty_index()
+        return i1, min(i2, len(self._raw_data))
+
+    def _qty_text(self):
+        i1, i2 = self._qty_index()
+        return '(%s, %s)' % ('off' if i1 == 0 else i1,
+                             'off' if i2 > len(self._raw_data) else i2)
+
+    def _draw_qty_marks(self, ax):
+        """Mark 1-2-5 quantities of every decade, where they fit, and both 'off' positions."""
+        num_points = len(self._raw_data)
+        pos = self._qty_pos
+        min_gap = 0.04 * (pos[-1] - pos[0])  # keeps labels from overlapping
+
+        major = [0, 1, num_points, num_points + 1]
+        decades = [10 ** i for i in range(len(str(num_points)))]
+        for m in (1, 5, 2):  # by importance
+            for qty in (m * decade for decade in decades):
+                if qty < num_points and np.abs(pos[major] - pos[qty]).min() >= min_gap:
+                    major.append(qty)
+        labels = ['off' if i in (0, num_points + 1) else str(i) for i in major]
+
+        # room around the 'off' positions, otherwise a handle on the very edge is hard to grab
+        margin = (pos[1] - pos[0]) / 4
+        ax.set_ylim(pos[0] - margin, pos[-1] + margin)
+        ax.set_axis_on()  # the slider hides it
+        ax.set_facecolor(self.fig.get_facecolor())
+        ax.grid(False)
+        ax.xaxis.set_visible(False)
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ax.yaxis.tick_right()
+        ax.set_yticks(pos[major], labels)
+        ax.tick_params(axis='y', labelsize=7)
+        for edge in (1, num_points):
+            ax.axhline(pos[edge], color=self.outlier_color_, linewidth=0.5, alpha=0.2)
+
+        # the title goes above the numbers of the scale
+        self.qty_slider.label.set_text('Log(qty)')
+        self.qty_slider.label.set_position((1.0, 1.02))
+        self.qty_slider.label.set_horizontalalignment('left')
+        self.qty_slider.label.set_fontsize(9)
+
     def on_key_press(self, event):
         if self.qty_slider is None:
             return
-        v1, v2 = self.qty_slider.val
-        num_points = len(self._raw_data)
-        if event.key == 'up' and v1+1 < v2:
-            self.qty_slider.set_val([v1+1, v2])
-        elif event.key == 'down' and v2 > 0:
-            self.qty_slider.set_val([v1 - 1, v2])
-        elif event.key == 'shift+up' and v2 < num_points:
-            self.qty_slider.set_val([v1, v2 + 1])
-        elif event.key == 'shift+down' and v1+1 < v2:
-            self.qty_slider.set_val([v1, v2-1])
+        i1, i2 = self._qty_index()
+        if event.key == 'up' and i1 + 1 < i2:
+            i1 += 1
+        elif event.key == 'down' and i1 > 0:
+            i1 -= 1
+        elif event.key == 'shift+up' and i2 <= len(self._raw_data):
+            i2 += 1
+        elif event.key == 'shift+down' and i1 + 1 < i2:
+            i2 -= 1
+        else:
+            return
+        self.qty_slider.set_val([self._qty_pos[i1], self._qty_pos[i2]])
 
     def _apply(self, event):
         if not self._run_visible:
@@ -501,11 +589,13 @@ class ClusterTree(object):
         self._plot_timer.start()
 
     def update_qty_slider(self, val):
-        num_points = len(self._raw_data)
-        self.qty_slider.poly.set_xy([[0, 0], [1, 0],
-                               [1, self.qty_slider.val[0]], [0, self.qty_slider.val[0]],
-                               [0, self.qty_slider.val[1]], [1, self.qty_slider.val[1]],
-                               [1, num_points], [0, num_points]])
+        v1, v2 = self.qty_slider.val
+        bottom, top = self.axs[0, 1].get_ylim()
+        self.qty_slider.poly.set_xy([[0, bottom], [1, bottom],
+                               [1, v1], [0, v1],
+                               [0, v2], [1, v2],
+                               [1, top], [0, top]])
+        self.qty_slider.valtext.set_text(self._qty_text())
         if val is None:
             return
         self._redraw_axes(self.axs[0, 1])
@@ -519,14 +609,8 @@ class ClusterTree(object):
         dis = np.inf
         dis_key = None
 
-        if self.qty_slider is None:
-            range_ = [0, np.inf]
-            qty_key = None
-        else:
-            range_ = self.qty_slider.val
-            qty_key = (int(range_[0]), int(range_[1]))
-
-        draw_key = (dis_key, qty_key, self._static_labels is not None)
+        range_ = self._qty_range()
+        draw_key = (dis_key, range_, self._static_labels is not None)
         if draw_key == self._last_drawn and self.scat_ is not None:
             return
 
@@ -568,13 +652,16 @@ class ClusterTree(object):
 
         td = datetime.datetime.now() - now
         if self._static_labels is None:
+            info = '%.3f sec · %d label%s · %.1f%% unlabeled' % (
+                td.total_seconds(), self._num_labels, '' if self._num_labels == 1 else 's',
+                100. * self._num_unlabeled / len(self._raw_data))
             if self._timer_text is None:
-                self._timer_text = axmain.text(0.05, 0.95, f'{td.total_seconds():.3f}' + " sec",
+                self._timer_text = axmain.text(0.05, 0.95, info,
                                                transform=self.fig.transFigure,
                                                # transform=plt.gcf().transFigure,
                                                verticalalignment='top', horizontalalignment='left')
             else:
-                self._timer_text.set_text(f'{td.total_seconds():.3f}' + " sec")
+                self._timer_text.set_text(info)
         if self.scat_ is not None and self.btn_apply is not None and not self._run_visible:
             if td.total_seconds() >= 3:
                 self._set_run_visible(True)
@@ -624,7 +711,7 @@ class ClusterTree(object):
         try:
             logging.getLogger('matplotlib').setLevel(logging.WARNING)
             import matplotlib.pyplot as plt
-            from matplotlib.widgets import Button, RangeSlider
+            from matplotlib.widgets import Button
             from matplotlib.transforms import blended_transform_factory
             import matplotlib.colors as Colors
         except ImportError:
@@ -755,13 +842,16 @@ class ClusterTree(object):
         self._stats_artists = [self._stats_text]
         self.fig.subplots_adjust(wspace=0.04)
 
-        axqty.plot(slider_sizes_bg, range(0, len(slider_sizes_bg)), 'k_', scalex='log', color=self.outlier_color_)
-        self.qty_slider = RangeSlider(axqty, "Qty", valmin=0, valmax=num_points,
-                                 valstep=1., orientation="vertical",
+        self._set_qty_positions()
+        pos = self._qty_pos
+        axqty.plot(slider_sizes_bg[1:], pos[1:-1], 'k_', scalex='log', color=self.outlier_color_)
+        qty_init = [max(int(round(num_points * part)), 1) for part in (0.25, 0.75)]
+        self.qty_slider = _qty_range_slider(axqty, pos, valinit=pos[qty_init],
                                  color=(self.outlier_color_[0],self.outlier_color_[1],self.outlier_color_[2],0.2),
                                  track_color=(0.5, 0.5, 0.5, 0.05),
                                  handle_style={"": "_", "size": 30},
         )
+        self._draw_qty_marks(axqty)
 
         self.btn_apply = Button(axbtn, 'Run', color='gray', hovercolor='green')
         self.btn_apply.on_clicked(self._apply)
