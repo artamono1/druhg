@@ -42,6 +42,7 @@ def set_new_variant(variant):
     1: ``one_diff``
     2: ``per_height``
     3: ``per_layer``
+    4: ``one_border``
     """
     global _new_variant
     _new_variant = int(variant)
@@ -84,15 +85,19 @@ cdef class Group:
             old_form *= border * node.cumsum_ni_sq_di_hi_clusters - node.cumsum_nidi_sq_hi_clusters
         elif _old_variant == 3:
             old_form *= border * node.cumsum_ni_sq_di_hi_clusters - node.cumsum_ni_sq_di_sumv_clusters
+        elif _old_variant == 4:
+            old_form *= border*node.sum_ni_sq_di
 
         if _new_variant == 0:
             new_form *= size
         elif _new_variant == 1:
-            new_form *= border*osize - node.sum_ni_di
+            new_form *= border*size - node.sum_ni_di
         elif _new_variant == 2:
             new_form *= border*node.cumsum_layers - node.cumsum_layers_heights
         elif _new_variant == 3:
             new_form *= border*node.cumsum_layers - node.cumsum_layers_edges
+        elif _new_variant == 4:
+            new_form *= border*size
 
 
 ############

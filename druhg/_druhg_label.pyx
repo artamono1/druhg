@@ -85,12 +85,12 @@ cdef class Clusterizer:
 
     cdef emerge_still(self):
         cdef:
-            np.intp_t p, u, i, j,
-            x_size, y_size,
+            np.intp_t p, u, i, j
+            np.intp_t x_size, y_size
 
-            loop_size1 = self._U.p_size,
-            loop_size2 = self._U.p_size * 2,
-            offset = self._U.get_offset()
+            np.intp_t loop_size1 = self._U.p_size
+            np.intp_t loop_size2 = self._U.p_size * 2
+            np.intp_t offset = self._U.get_offset()
 
             np.intp_t x_is_cluster, y_is_cluster
             GroupNode x_node, y_node
@@ -129,17 +129,17 @@ cdef class Clusterizer:
                 data_dict[p] = GroupNode(
                     sum_reciprocals=pair_sum,
                     sum_uniqs=v,
-                    sum_ni_sq=2.,
-                    sum_ni_sq_di=2. * v,
-                    sum_nidi_sq=2. * v * v,
-                    sum_ni_di=2. * v,
-                    cumsum_layers=2.,
-                    cumsum_layers_heights=2. * v,
-                    cumsum_layers_edges=2. * v,
-                    cumsum_ni_di_hi_clusters=2. * v,
-                    cumsum_ni_sq_di_hi_clusters=2. * v,
-                    cumsum_nidi_sq_hi_clusters=2. * v * v,
-                    cumsum_ni_sq_di_sumv_clusters=2. * v * v,
+                    sum_ni_sq=1.+y_size,
+                    sum_ni_sq_di=(1.+y_size) * v,
+                    sum_nidi_sq=(1.+y_size) * v * v,
+                    sum_ni_di=(1.+y_size) * v,
+                    cumsum_layers=(1.+y_size),
+                    cumsum_layers_heights=(1.+y_size) * v,
+                    cumsum_layers_edges=(1.+y_size) * v,
+                    cumsum_ni_di_hi_clusters=(1.+y_size) * v,
+                    cumsum_ni_sq_di_hi_clusters=(1.+y_size) * v,
+                    cumsum_nidi_sq_hi_clusters=(1.+y_size) * v * v,
+                    cumsum_ni_sq_di_sumv_clusters=(1.+y_size) * v * v,
                 )
 
         logger.info('Labeling: %s nodes allocated', len(data_dict))
@@ -169,13 +169,15 @@ cdef class Clusterizer:
 
             v = self._values_arr[p]
             logger.debug('v %s', v)
-            
+
             # x_group cannot be an outlier by construction
             x_node = data_dict[i]
             del data_dict[i]
             x_is_cluster = self.ret_clusters[i]
 
-            _y_is_cluster = 0  # outlier has no edges
+            # _y_is_cluster = 0  # outlier has no edges
+            _y_is_cluster = 1  # outlier affects
+
             y_is_cluster = -1  # outlier auto-clusterize
             if y_size == 1:
                 y_node = outlier  # stub, values are ignored

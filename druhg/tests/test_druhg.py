@@ -25,7 +25,21 @@ blobs, _ = datasets.make_blobs(n_samples=50, centers=[(-0.75, 2.25), (1.0, 2.0)]
 
 _plot_graph = 1
 _test_extra_visualisation = 1
-_not_fail_all = True
+_not_fail_all = False
+
+from druhg._druhg_group import set_old_variant, set_new_variant
+# set_old_variant(0)  # base
+# set_old_variant(1)  # one_diff
+# set_old_variant(2)  # per_height
+# set_old_variant(3)  # per_layer
+set_old_variant(4)  # one_border
+
+# set_new_variant(0)  # base
+set_new_variant(1)  # one_diff
+# set_new_variant(2)  # per_height
+# set_new_variant(3)  # per_layer
+# set_old_variant(4)  # one_border
+
 
 def test_Buffer(filename=None):
     print(Buffer.__members__)
