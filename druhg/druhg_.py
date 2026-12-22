@@ -714,8 +714,18 @@ class DRUHG(BaseEstimator, ClusterMixin):
         self.mst_time_ = None
         self.num_pure_edges_ = 0
         self.num_bulks_ = None
+        self._label_limits = None  # set by relabel()
+
+    def _current_limits(self):
+        """Cluster size limits behind the current `labels_`."""
+        if self._label_limits is not None:
+            return self._label_limits
+        _, limitL, limitH = _resolve_size_range(
+            self._size, self._metric_kwargs.get('size_range'), self.limitL, self.limitH)
+        return int(limitL), int(limitH)
 
     def _store_tree_result(self, buffers, num_edges):
+        self._label_limits = None
         self.buffers_ = buffers
         self.num_edges_ = num_edges
         self.interrupt_reason_ = buffers.get(Buffer.INTERRUPTED.value)
@@ -991,6 +1001,7 @@ class DRUHG(BaseEstimator, ClusterMixin):
             fix_outliers=fix_outliers, edgepairs_arr=self.buffers_[Buffer.MST.value],
             precision=precision, **kwargs)
         self.buffers_[Buffer.LABELS.value] = self.labels_
+        self._label_limits = (int(limitL), int(limitH))
 
         return self.labels_
 
@@ -1057,6 +1068,7 @@ class DRUHG(BaseEstimator, ClusterMixin):
             mst_time=self.mst_time_,
             num_pure_edges=self.num_pure_edges_,
             num_bulks=self.num_bulks_,
+            size_range=self._current_limits(),
         )
 
     def plot(self, static_labels=None, axis=None, **kwargs):
@@ -1075,4 +1087,5 @@ class DRUHG(BaseEstimator, ClusterMixin):
             mst_time=self.mst_time_,
             num_pure_edges=self.num_pure_edges_,
             num_bulks=self.num_bulks_,
+            size_range=self._current_limits(),
         ).plot(static_labels=static_labels, axis=axis, **kwargs)
