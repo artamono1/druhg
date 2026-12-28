@@ -324,7 +324,7 @@ cdef class UniversalReciprocity (object):
                 return 0
 
             rank = r + 1
-            while rank < self.max_neighbors_search and dists[i, rank] <= dis + self.PRECISION:
+            while rank < self.max_neighbors_search and dists[i, rank] < dis + self.PRECISION:
                 rank += 1
 
             odis = dists[j, rank - 1]
@@ -345,15 +345,11 @@ cdef class UniversalReciprocity (object):
                                     np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
                                     Relation* rel):
         cdef:
-            int rank, orank, r, inter, is_equidistant, start
-            np.intp_t j
+            int rank, orank, r, inter, start, unreachable
+            np.intp_t j, _i
 
-            np.double_t v, dis, equidistance
+            np.double_t v, dis
         rel.reciprocity = INF
-
-        is_equidistant = 0
-        equidistance = 0
-        rank = 0
 
         self.ball_gen += 1
         if self.ball_gen == 0:
@@ -369,11 +365,13 @@ cdef class UniversalReciprocity (object):
         for r in range(start):
             self.ball_stamp[inds[i, r]] = self.ball_gen
 
+        rank = self.max_neighbors_search + 1
+        dis = 0
         for r in range(start, <int>self.max_neighbors_search):
             # Plateau is [first eligible, rank). A streak that reaches the end
             # of the neighbor list never hits this and returns below.
 
-            if is_equidistant and r >= rank:
+            if r >= rank:
                 return 1
 
             j = inds[i, r]
@@ -381,44 +379,41 @@ cdef class UniversalReciprocity (object):
             if self.cluster_uf.is_same_parent(parent, j):
                 continue
 
-            dis = dists[i, r]
-            assert(dis > self.PRECISION)
+            if dis == 0: # we can come back for equidistant evaluation
+                dis = dists[i, r]
+                assert(dis > self.PRECISION)
 
-            if not is_equidistant:
                 self.cluster_scan_from[i] = r
                 rank = r + 1
-                while rank < self.max_neighbors_search and dists[i, rank] <= dis + self.PRECISION:
+                while rank < self.max_neighbors_search and dists[i, rank] < dis + self.PRECISION:
                     self.ball_stamp[inds[i, rank]] = self.ball_gen
                     rank += 1
-                if rank > r + 1:
-                    equidistance = dis
 
             orank = 0
             inter = 0
-            while orank < self.max_neighbors_search and dists[j, orank] <= dis + self.PRECISION:
-                inter += inds[j, orank] != i and self.ball_stamp[inds[j, orank]] == self.ball_gen
+            unreachable = 1
+            while orank < self.max_neighbors_search and dists[j, orank] < dis + self.PRECISION:
+                _i = inds[j, orank]
+                unreachable -= _i==i # guarantee that orank!=inter
+                inter += self.ball_stamp[_i] == self.ball_gen and dists[j, orank] + self.PRECISION < dis
                 orank += 1
 
-            v = max(dists[i, orank - 1] + self.PRECISION,  dis * rank / (orank - inter)) # со своей стороны r<=oR
+            v = max(dists[i, orank - 1] + self.PRECISION,  dis * rank / (orank + unreachable - inter))
 
             assert(v!=0)
             assert(v+self.PRECISION>dis)
 
             if self.logger_debug:
-                self.logger.debug('%s-%s closest %s', i, j, v)
-                self.logger.debug('  r %s, %s (%s) d %s (%s, %s)', rank+1, orank+1, inter, dis, dists[i, orank], dists[j, rank])
+                self.logger.debug('ids %s-%s closest %s (%s)', i, j, v, dis)
+                self.logger.debug('  r %s %s (%s) = %s, dR %s',
+                    rank+1, orank+1, inter, dis * rank / (orank + unreachable - inter), dists[i, orank-1])
 
-            if equidistance == 0:
+            if v < rel.reciprocity:
                 rel.endpoint = j
                 rel.max_rank = orank
                 rel.reciprocity = v
-                return 1
-            if not is_equidistant or v < rel.reciprocity:
-                is_equidistant = 1
-                rel.endpoint = j
-                rel.max_rank = orank
-                rel.reciprocity = v
-        return is_equidistant
+
+        return dis!=0
 
     cdef void _clear_optimum(self, np.intp_t i):
         self.opt_values[i] = INF

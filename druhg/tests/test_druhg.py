@@ -30,6 +30,45 @@ _not_fail_all = True
 def test_Buffer(filename=None):
     print(Buffer.__members__)
 
+
+def test_equilateral_triangle(filename=None):
+    if filename is None:
+        filename = test_equilateral_triangle.__name__
+    XX = [[0., 0.], [0,2.], [np.sqrt(3)+0.00001, 1]]
+
+    XX = np.array(XX)
+    dr = DRUHG(algorithm='slow', max_ranking=200, limitL=1, limitH=1000, verbose=False, do_edges=True)
+    dr.fit(XX)
+    print('equilateral', XX)
+
+    edges = dr.values_
+    print ('edges %s %s', edges[0], edges[1] )
+    assert (edges[1]/edges[0] <= 1.+1./10.)
+
+    XX = [[0., 0.], [0,2.+0.00001], [np.sqrt(3)+0.00001, 1]]
+
+    XX = np.array(XX)
+    dr = DRUHG(algorithm='slow', max_ranking=200, limitL=1, limitH=1000, verbose=False, do_edges=True)
+    dr.fit(XX)
+    print('standard', XX)
+
+    edges = dr.values_
+    print ('edges %s %s', edges[0], edges[1] )
+    assert (edges[1]/edges[0] <= 1.+1./10.)
+
+    XX = [[0., 0.], [0,2.], [0, 4+0.00001]]
+
+    XX = np.array(XX)
+    dr = DRUHG(algorithm='slow', max_ranking=200, limitL=1, limitH=1000, verbose=False, do_edges=True)
+    dr.fit(XX)
+    print('string', XX)
+
+    edges = dr.values_
+    print ('edges %s %s', edges[0], edges[1] )
+    assert (edges[1]/edges[0] >= 2.)
+
+    assert _not_fail_all
+
 def test_minitest(filename=None):
     if filename is None:
         filename = test_minitest.__name__
@@ -1010,7 +1049,6 @@ def test_copycats3():
 #         np.random.shuffle(XX)
 #         dr = DRUHG(algorithm='slow', max_ranking=200, limitL=1, limitH=int(len(XX) / 2), verbose=False)
 #         dr.fit(XX)
-
 
 
 def test_triangle(scale=1., height1=0.45, height2=0.5, dis=0, filename=None, three_clusters=True):
