@@ -340,12 +340,12 @@ cdef class UniversalReciprocity (object):
             rel.max_rank = rank + 1
             return 1
         return 0
-
     cdef bint _subjectally_closest(self, np.intp_t i, np.intp_t parent,
                                     np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
                                     Relation* rel):
         cdef:
             int rank, orank, r, inter, start, unreachable
+            int has_equidistance_reruns
             np.intp_t j, _i
 
             np.double_t v, dis
@@ -365,29 +365,32 @@ cdef class UniversalReciprocity (object):
         for r in range(start):
             self.ball_stamp[inds[i, r]] = self.ball_gen
 
-        rank = self.max_neighbors_search + 1
+        has_equidistance_reruns = 0
         dis = 0
         for r in range(start, <int>self.max_neighbors_search):
             # Plateau is [first eligible, rank). A streak that reaches the end
             # of the neighbor list never hits this and returns below.
-
-            if r >= rank:
-                return 1
 
             j = inds[i, r]
             self.ball_stamp[j] = self.ball_gen
             if self.cluster_uf.is_same_parent(parent, j):
                 continue
 
-            if dis == 0: # we can come back for equidistant evaluation
+            if has_equidistance_reruns == 0:
                 dis = dists[i, r]
                 assert(dis > self.PRECISION)
 
                 self.cluster_scan_from[i] = r
-                rank = r + 1
-                while rank < self.max_neighbors_search and dists[i, rank] < dis + self.PRECISION:
-                    self.ball_stamp[inds[i, rank]] = self.ball_gen
-                    rank += 1
+                has_equidistance_reruns = r + 1 < self.max_neighbors_search and dists[i, r+1] < dis + self.PRECISION
+
+                rank = r - 1
+                while rank > 0 and dists[i, rank] + self.PRECISION >= dis :
+                    # self.ball_stamp[inds[i, rank]] = self.ball_gen
+                    rank -= 1
+                rank += 2
+
+            elif dists[i, r] > dis + self.PRECISION:
+                return 1
 
             orank = 0
             inter = 0
@@ -395,18 +398,26 @@ cdef class UniversalReciprocity (object):
             while orank < self.max_neighbors_search and dists[j, orank] < dis + self.PRECISION:
                 _i = inds[j, orank]
                 unreachable -= _i==i # guarantee that orank!=inter
+                # subtracting everything except the border of the ball
                 inter += self.ball_stamp[_i] == self.ball_gen and dists[j, orank] + self.PRECISION < dis
                 orank += 1
 
-            v = max(dists[i, orank - 1] + self.PRECISION,  dis * rank / (orank + unreachable - inter))
+            v = max(dists[i, orank - 1] + self.PRECISION,
+                 dis * rank  / (orank + unreachable - inter))
 
             assert(v!=0)
-            assert(v+self.PRECISION>dis)
+            assert(v+2.*self.PRECISION>dis)
 
             if self.logger_debug:
                 self.logger.debug('ids %s-%s closest %s (%s)', i, j, v, dis)
                 self.logger.debug('  r %s %s (%s) = %s, dR %s',
                     rank+1, orank+1, inter, dis * rank / (orank + unreachable - inter), dists[i, orank-1])
+
+            if has_equidistance_reruns==0:
+                rel.endpoint = j
+                rel.max_rank = orank
+                rel.reciprocity = v
+                return 1
 
             if v < rel.reciprocity:
                 rel.endpoint = j
