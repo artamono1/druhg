@@ -10,6 +10,14 @@ import pytest  # delete __init__.py or it wont work
 import time
 
 from druhg import DRUHG, druhg, Buffer
+from druhg._druhg_tree import set_mst_value
+
+# set_mst_value(1)  # subjectally+ball
+# set_mst_value(2)  # subjectally+parent
+# set_mst_value(3)  # reciprocity+ball
+# set_mst_value(4)  # reciprocity+parent
+# set_mst_value(5)  # closest_2+ball
+set_mst_value(1)
 
 import matplotlib
 matplotlib.use('Qt5Agg')
@@ -26,6 +34,10 @@ blobs, _ = datasets.make_blobs(n_samples=50, centers=[(-0.75, 2.25), (1.0, 2.0)]
 _plot_graph = 1
 _test_extra_visualisation = 1
 _not_fail_all = True
+
+from druhg._druhg_tree import set_mst_value
+set_mst_value(5)
+
 
 def test_Buffer(filename=None):
     print(Buffer.__members__)
