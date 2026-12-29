@@ -472,6 +472,7 @@ cdef class UniversalReciprocity (object):
                                     Relation* rel):
         cdef:
             int rank, orank, r, inter, start, reachable
+            int has_equidistance_reruns = 0
             np.intp_t j, _i
 
             np.double_t v, dis
@@ -502,10 +503,7 @@ cdef class UniversalReciprocity (object):
             if self.cluster_uf.is_same_parent(parent, j):
                 continue
 
-            if r >= rank:
-                return 1
-
-            if dis == 0: # we can come back for equidistant evaluation
+            if has_equidistance_reruns == 0:
                 dis = dists[i, r]
                 assert(dis > self.PRECISION)
 
@@ -514,6 +512,9 @@ cdef class UniversalReciprocity (object):
                 while rank < self.max_neighbors_search and dists[i, rank] < dis + self.PRECISION:
                     self.ball_stamp[inds[i, rank]] = self.ball_gen
                     rank += 1
+                    has_equidistance_reruns = 1
+            elif r >= rank:
+                return 1
 
             orank = 0
             inter = 0
@@ -535,16 +536,18 @@ cdef class UniversalReciprocity (object):
                 self.logger.debug('  r %s %s (%s) = %s, dR %s',
                     rank+1, orank+1, inter, dis * (rank + reachable - inter) / orank, dists[i, orank-1])
 
-            if r >= rank:
+            if has_equidistance_reruns==0:
                 rel.endpoint = j
                 rel.max_rank = orank
                 rel.reciprocity = v
                 return 1
-                
+
             if v < rel.reciprocity:
                 rel.endpoint = j
                 rel.max_rank = orank
                 rel.reciprocity = v
+            if r + 1 >= rank:
+                return 1
 
         return dis!=0
 
