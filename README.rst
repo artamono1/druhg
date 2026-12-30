@@ -25,7 +25,7 @@ Basic Concept
 
 The algorithm applies **the universal society rule: treat others as you want to be treated**.
 
-Point A inspects the surroundings of point B and converts that view into its own. Each pair ``A, B`` produces a **dialectical distance** ``max( r/(R-∩) d(r); d(R) )``, where ``r`` and ``R`` are the numbers of points inside the balls from A to B and from B to A. The closest dialectical distance wins and crystallizes into an edge. The process repeats.
+Point A inspects the surroundings of point B and converts that view into its own. Each pair ``A, B`` produces a **dialectical distance** ``max( (r-∩_B)'/(R-∩_A) d(r); d(R) )``, where ``r`` and ``R`` are the numbers of points inside the balls from A to B and from B to A. ``∩_A`` and ``∩_B`` represents neighbors that are closer to A or B. The closest dialectical distance wins and crystallizes into an edge. The process repeats.
 
 This orders outliers last and equal densities first. It is a strong EDA (exploratory data analysis) method, a replacement for (H)DBSCAN, and a global-outlier detector.
 
