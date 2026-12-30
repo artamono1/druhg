@@ -85,20 +85,22 @@ cdef class Clusterizer:
 
     cdef emerge_still(self):
         cdef:
-            np.intp_t p, u, i, j,
-            x_size, y_size,
+            np.intp_t p, u, i, j
+            np.intp_t x_size, y_size
 
-            loop_size1 = self._U.p_size,
-            loop_size2 = self._U.p_size * 2,
-            offset = self._U.get_offset()
+            np.intp_t loop_size1 = self._U.p_size
+            np.intp_t loop_size2 = self._U.p_size * 2
+            np.intp_t offset = self._U.get_offset()
 
             np.intp_t x_is_cluster, y_is_cluster
             GroupNode x_node, y_node
 
             np.double_t v, limit = 0.
+            np.double_t nidi
 
         data_dict = {}
-        outlier = GroupNode(0)  # stub, values are ignored
+        # A single point. Aggregate reads its path and diffs, so they must be 0.
+        outlier = GroupNode(0, 0, 0, 0, 0)
 
         logger = logging.getLogger(__package__)
 
@@ -120,7 +122,17 @@ cdef class Clusterizer:
 
             if y_size != 0:  # same as y_size == 1
                 self.ret_clusters[p] = 1
-                data_dict[p] = GroupNode(sum_reciprocals=1. / v if v != 0. else 0.)
+                # A pair is two clustered points of size 1.
+                # Paths: both points meet one edge v. Net path: 2v. Size path: 2.
+                # Inside diff: (2v)^2. Outside diff: -2v. Clusters nidi: 2v.
+                nidi = v*(1. + y_size)
+                data_dict[p] = GroupNode(
+                    inside_diff=pow(nidi,2),
+                    outside_diff=-nidi,
+                    clusters_nidi=nidi,
+                    size_path=(1. + y_size),
+                    net_path=nidi,
+                )
 
         logger.info('Labeling: %s nodes allocated', len(data_dict))
 
@@ -149,16 +161,17 @@ cdef class Clusterizer:
 
             v = self._values_arr[p]
             logger.debug('v %s', v)
-            
+
             # x_group cannot be an outlier by construction
             x_node = data_dict[i]
             del data_dict[i]
             x_is_cluster = self.ret_clusters[i]
 
-            _y_is_cluster = 0  # outlier has no edges
+            # _y_is_cluster = 0  # outlier has no edges
+            _y_is_cluster = 1  # outlier affects
             y_is_cluster = -1  # outlier auto-clusterize
             if y_size == 1:
-                y_node = outlier  # stub, values are ignored
+                y_node = outlier
             else:
                 j = self.ret_clusters[p]  # id, not a clusters
                 logger.debug('%s -data_dict j', j)

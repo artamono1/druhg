@@ -424,6 +424,8 @@ def druhg(X, max_ranking=16,
         buffers[Buffer.PURE_EDGES.value] = ur.get_num_pure_edges()
         n_bulks = ur.get_num_bulks()
         buffers[Buffer.N_BULKS.value] = None if n_bulks < 0 else n_bulks
+        ur = None
+        tree = None
     else:
         num_edges = 0
         buffers[Buffer.INTERRUPTED.value] = 'KeyboardInterrupt'

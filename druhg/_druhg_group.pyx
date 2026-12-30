@@ -43,22 +43,25 @@ cdef class Group:
         if border <= 0:
             return edges
 
-        # The edge has two sets of points. Iterate over points to get their link(cluster).
-        # Double cluster merge: uniq_edges != #clusters
-        new_form = border * osize * node.sum_reciprocals * edges
-        old_shells = 1. * (edges + oedges) * size
-        is_cluster = -edges if new_form + _group_PRECISION >= old_shells else edges
+        old_form = node.inside_diff
+        new_form = 1.*osize*border * (border*size + node.outside_diff)
+
+        is_cluster = -edges if new_form + _group_PRECISION >= old_form else edges
 
         logger = logging.getLogger(__package__)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                '%.2f is_cluster %.2f %s %.1f > %.1f sum 1/di %.2f clusters %s SSS %s vs oclusters %s oSSS %s',
+                '%.6g is_cluster %.4g %s old %.6g < new %.6g '
+                'clusters %s SSS %s vs oclusters %s oSSS %s '
+                'inside_diff %.6g outside_diff %.6g clusters_nidi %.6g '
+                'size_path %.6g net_path %.6g',
                 border,
-                new_form / (old_shells + _group_PRECISION),
-                abs(new_form) + _group_PRECISION >= abs(old_shells),
-                new_form, old_shells,
-                node.sum_reciprocals,
+                new_form / (old_form + _group_PRECISION),
+                is_cluster < 0,
+                old_form, new_form,
                 edges, size, oedges, osize,
+                node.inside_diff, node.outside_diff, node.clusters_nidi,
+                node.size_path, node.net_path,
             )
 
         return is_cluster  # negative if clustered
@@ -76,12 +79,23 @@ cdef class Group:
             + (0 if oedges_and_clustering < 0 else oedges_and_clustering) \
             + (1 if (edges_and_clustering < 0 or oedges_and_clustering < 0) else 0)
 
-        same_parent_points = size * (edges_and_clustering < 0) \
-                           + osize * (oedges_and_clustering < 0)
+############ Every point accumulate the edge in it's path.
+############ Clusterisation divides the path, cluster head measures the difference.
+############ 0,d1,d2,d3, dh, d5,d6,d7, D: sum↓(d_h - d_3-0) vs sum↑(d_5-7-D - d_h)
 
-        # 1 / di sum per linked
-        node.sum_reciprocals = (0 if edges_and_clustering < 0 else node.sum_reciprocals) \
-                             + (0 if oedges_and_clustering < 0 else onode.sum_reciprocals) \
-                             + ((1. / v) if same_parent_points != 0 else 0)
+        # ni*di sum(di - di↓) sum per cluster
+        node.inside_diff =  ((v* size * ( v*( size +  node.size_path) -  node.net_path)) if  edges_and_clustering < 0 else  node.inside_diff) \
+                          + ((v*osize * ( v*(osize + onode.size_path) - onode.net_path)) if oedges_and_clustering < 0 else onode.inside_diff)
+
+        node.size_path = size+osize + node.size_path + onode.size_path
+        node.net_path = v*(size+osize) + node.net_path + onode.net_path
+
+        # ni sum(di↑ - di) sum per cluster
+        node.outside_diff = (-v*size if edges_and_clustering < 0 else node.outside_diff + v*size - node.clusters_nidi) \
+                          + (-v*osize if oedges_and_clustering < 0 else onode.outside_diff + v*osize - onode.clusters_nidi)
+
+        # ni * di sum per cluster
+        node.clusters_nidi = (v* size if edges_and_clustering < 0 else node.clusters_nidi) \
+                           + (v*osize if oedges_and_clustering < 0 else onode.clusters_nidi)
 
         return res

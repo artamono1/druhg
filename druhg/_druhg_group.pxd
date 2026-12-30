@@ -15,7 +15,11 @@ cimport numpy as np
 cdef set_precision(np.double_t prec)
 
 cdef struct GroupNode:
-    np.double_t sum_reciprocals  # 1 / di sum per linked
+    np.double_t inside_diff  # ni*di sum(di - di↓) sum per cluster
+    np.double_t outside_diff  # ni sum(di↑ - di) sum per cluster
+    np.double_t clusters_nidi  # ni * di sum per cluster
+    np.double_t size_path  # path that counts edges instead of summing v
+    np.double_t net_path  # sum of v over every point and every edge above it
 
 cdef class Group:
     cdef:

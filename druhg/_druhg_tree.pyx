@@ -101,6 +101,8 @@ cdef class UniversalReciprocity (object):
         np.ndarray ball_stamp_arr
         np.uint32_t[::1] ball_stamp
         np.uint32_t ball_gen
+        np.ndarray ball_dist_arr
+        np.double_t[::1] ball_dist
 
         np.intp_t result_edges
         np.ndarray result_values_arr
@@ -163,8 +165,11 @@ cdef class UniversalReciprocity (object):
 
         # Generation-stamped membership: stamp[j] == ball_gen means j is in the ball.
         # Avoids Python set hash traffic on every reciprocity evaluation.
+        # ball_dist[j] is dist(i, j) for the point i whose ball is currently stamped.
         self.ball_stamp_arr = np.zeros(self.num_points, dtype=np.uint32)
         self.ball_stamp = self.ball_stamp_arr
+        self.ball_dist_arr = np.zeros(self.num_points, dtype=np.double)
+        self.ball_dist = self.ball_dist_arr
         self.ball_gen = 0
 
         self.max_neighbors_search = max_neighbors_search
@@ -270,6 +275,35 @@ cdef class UniversalReciprocity (object):
         if self.result_edges != self.num_points - 1:
             self._finalize_incomplete_tree()
 
+    cdef void _release_mst_scratch(self):
+        # MST scoring is done. Labeling only needs the result buffers and the
+        # integer stats getters. Unbind memoryviews first so the arrays can die.
+        self.ball_stamp = None
+        self.ball_dist = None
+        self.opt_values = None
+        self.opt_endpoints = None
+        self.opt_rank = None
+        self.cluster_scan_from = None
+        self.bulk_size = None
+
+        self.ball_stamp_arr = None
+        self.ball_dist_arr = None
+        self.opt_values_arr = None
+        self.opt_endpoints_arr = None
+        self.opt_rank_arr = None
+        self.cluster_scan_from_arr = None
+        self.bulk_size_arr = None
+
+        self.cluster_target_lists = None
+        self.bulk_values = None
+        self.bulk_borders = None
+        self.bulk_uf = None
+        self.bulk_sizes_heap = None
+        self.bulk_parked_heap = None
+
+        self.tree = None
+        self.dist_tree = None
+
     cdef void result_write(self, np.double_t v, np.intp_t a, np.intp_t b, np.double_t r):
         cdef np.intp_t i
 
@@ -344,9 +378,9 @@ cdef class UniversalReciprocity (object):
                                     np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
                                     Relation* rel):
         cdef:
-            int rank, orank, r, inter, start, unreachable
+            int rank, orank, r, inter, start, closer_to_j, closer_to_i
             int has_equidistance_reruns
-            np.intp_t j, _i
+            np.intp_t j, _i, _j
 
             np.double_t v, dis
         rel.reciprocity = INF
@@ -357,13 +391,16 @@ cdef class UniversalReciprocity (object):
             self.ball_stamp_arr.fill(0)
             self.ball_gen = 1
         self.ball_stamp[i] = self.ball_gen
+        self.ball_dist[i] = 0.
 
         # cluster_scan_from is the first neighbor that was outside the cluster last
         # time. Earlier neighbors are still inside; stamp them so the shared
         # count matches a walk from 0, then resume parent checks there.
         start = <int>self.cluster_scan_from[i]
         for r in range(start):
-            self.ball_stamp[inds[i, r]] = self.ball_gen
+            j = inds[i, r]
+            self.ball_stamp[j] = self.ball_gen
+            self.ball_dist[j] = dists[i, r]
 
         has_equidistance_reruns = 0
         dis = 0
@@ -373,6 +410,7 @@ cdef class UniversalReciprocity (object):
 
             j = inds[i, r]
             self.ball_stamp[j] = self.ball_gen
+            self.ball_dist[j] = dists[i, r]
             if self.cluster_uf.is_same_parent(parent, j):
                 continue
 
@@ -383,35 +421,43 @@ cdef class UniversalReciprocity (object):
                 self.cluster_scan_from[i] = r
                 has_equidistance_reruns = r + 1 < self.max_neighbors_search and dists[i, r+1] < dis + self.PRECISION
 
-                rank = r - 1
-                while rank > 0 and dists[i, rank] + self.PRECISION >= dis :
-                    # self.ball_stamp[inds[i, rank]] = self.ball_gen
-                    rank -= 1
-                rank += 2
+                rank = r + 1
+                while rank < <int>self.max_neighbors_search and dists[i, rank] < dis + self.PRECISION:
+                    _j = inds[i, rank]
+                    self.ball_stamp[_j] = self.ball_gen
+                    self.ball_dist[_j] = dists[i, rank]
+                    rank += 1
 
             elif dists[i, r] > dis + self.PRECISION:
                 return 1
 
             orank = 0
-            inter = 0
-            unreachable = 1
+            closer_to_j = 0
+            closer_to_i = 0
             while orank < self.max_neighbors_search and dists[j, orank] < dis + self.PRECISION:
                 _i = inds[j, orank]
-                unreachable -= _i==i # guarantee that orank!=inter
-                # subtracting everything except the border of the ball
-                inter += self.ball_stamp[_i] == self.ball_gen and dists[j, orank] + self.PRECISION < dis
+                if self.ball_stamp[_i] == self.ball_gen:
+                    # Shared neighbor: stays with i unless strictly closer to j.
+                    if dists[j, orank] + self.PRECISION < self.ball_dist[_i]:
+                        closer_to_j += 1
+                    else:
+                        closer_to_i += 1
                 orank += 1
 
+            assert (rank - closer_to_j > 0)
+            assert (1 + orank - closer_to_i > 0)
+
             v = max(dists[i, orank - 1] + self.PRECISION,
-                 dis * rank  / (orank + unreachable - inter))
+                 dis * (rank - closer_to_j)  / (1 + orank - closer_to_i))
 
             assert(v!=0)
             assert(v+2.*self.PRECISION>dis)
 
             if self.logger_debug:
                 self.logger.debug('ids %s-%s closest %s (%s)', i, j, v, dis)
-                self.logger.debug('  r %s %s (%s) = %s, dR %s',
-                    rank+1, orank+1, inter, dis * rank / (orank + unreachable - inter), dists[i, orank-1])
+                self.logger.debug('  r %s (-%s) %s (-%s) = %s, dR %s',
+                    rank+1, 1+closer_to_j, orank+1, closer_to_i,
+                    dis * (rank - closer_to_j)  / (1 + orank - closer_to_i), dists[i, orank-1])
 
             if has_equidistance_reruns==0:
                 rel.endpoint = j
@@ -599,13 +645,16 @@ cdef class UniversalReciprocity (object):
         self.t0 = time.monotonic()
         self.t_last_progress = self.t0
         try:
-            edge_cases = self._form_mst()
-        except KeyboardInterrupt:
-            self._note_interrupt('KeyboardInterrupt')
-        try:
-            self._finish_mst(edge_cases)
-        except KeyboardInterrupt:
-            self._note_interrupt('KeyboardInterrupt')
+            try:
+                edge_cases = self._form_mst()
+            except KeyboardInterrupt:
+                self._note_interrupt('KeyboardInterrupt')
+            try:
+                self._finish_mst(edge_cases)
+            except KeyboardInterrupt:
+                self._note_interrupt('KeyboardInterrupt')
+        finally:
+            self._release_mst_scratch()
 
     cdef np.intp_t _form_mst(self) except -1:
         # DRUHG
@@ -693,6 +742,10 @@ cdef class UniversalReciprocity (object):
             i -= 1
             if dists[i, 0] < 0.:
                 self.log.error('Distances cannot be negative! Exiting. '+str(i)+' '+str(dists[i, 0]))
+                dists = None
+                inds = None
+                knn_dist = None
+                knn_indices = None
                 return edge_cases
             if self._pure_reciprocity(i, inds, dists, &rel, &infinitesimal):
                 j = rel.endpoint
@@ -716,6 +769,10 @@ cdef class UniversalReciprocity (object):
         if self.result_edges >= self.num_points - 1:
             self.n_bulks = 1
             self.log.info('Two subjects only')
+            dists = None
+            inds = None
+            knn_dist = None
+            knn_indices = None
             return edge_cases
         if warn > 0:
             self.log.info(
@@ -806,4 +863,8 @@ cdef class UniversalReciprocity (object):
                     break
 
         self.log.info(f'MSTree: {n_parked} edges committed from parked bulks.')
+        dists = None
+        inds = None
+        knn_dist = None
+        knn_indices = None
         return edge_cases
