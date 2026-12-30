@@ -101,6 +101,8 @@ cdef class UniversalReciprocity (object):
         np.ndarray ball_stamp_arr
         np.uint32_t[::1] ball_stamp
         np.uint32_t ball_gen
+        np.ndarray ball_dist_arr
+        np.double_t[::1] ball_dist
 
         np.intp_t result_edges
         np.ndarray result_values_arr
@@ -163,8 +165,11 @@ cdef class UniversalReciprocity (object):
 
         # Generation-stamped membership: stamp[j] == ball_gen means j is in the ball.
         # Avoids Python set hash traffic on every reciprocity evaluation.
+        # ball_dist[j] is dist(i, j) for the point i whose ball is currently stamped.
         self.ball_stamp_arr = np.zeros(self.num_points, dtype=np.uint32)
         self.ball_stamp = self.ball_stamp_arr
+        self.ball_dist_arr = np.zeros(self.num_points, dtype=np.double)
+        self.ball_dist = self.ball_dist_arr
         self.ball_gen = 0
 
         self.max_neighbors_search = max_neighbors_search
@@ -344,7 +349,7 @@ cdef class UniversalReciprocity (object):
                                     np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
                                     Relation* rel):
         cdef:
-            int rank, orank, r, inter, start, unreachable
+            int rank, orank, r, inter, start, closer_to_j, closer_to_i
             int has_equidistance_reruns
             np.intp_t j, _i
 
@@ -357,13 +362,16 @@ cdef class UniversalReciprocity (object):
             self.ball_stamp_arr.fill(0)
             self.ball_gen = 1
         self.ball_stamp[i] = self.ball_gen
+        self.ball_dist[i] = 0.
 
         # cluster_scan_from is the first neighbor that was outside the cluster last
         # time. Earlier neighbors are still inside; stamp them so the shared
         # count matches a walk from 0, then resume parent checks there.
         start = <int>self.cluster_scan_from[i]
         for r in range(start):
-            self.ball_stamp[inds[i, r]] = self.ball_gen
+            j = inds[i, r]
+            self.ball_stamp[j] = self.ball_gen
+            self.ball_dist[j] = dists[i, r]
 
         has_equidistance_reruns = 0
         dis = 0
@@ -373,6 +381,7 @@ cdef class UniversalReciprocity (object):
 
             j = inds[i, r]
             self.ball_stamp[j] = self.ball_gen
+            self.ball_dist[j] = dists[i, r]
             if self.cluster_uf.is_same_parent(parent, j):
                 continue
 
@@ -383,35 +392,41 @@ cdef class UniversalReciprocity (object):
                 self.cluster_scan_from[i] = r
                 has_equidistance_reruns = r + 1 < self.max_neighbors_search and dists[i, r+1] < dis + self.PRECISION
 
-                rank = r - 1
-                while rank > 0 and dists[i, rank] + self.PRECISION >= dis :
-                    # self.ball_stamp[inds[i, rank]] = self.ball_gen
-                    rank -= 1
-                rank += 2
+                rank = r + 1
+                while rank < <int>self.max_neighbors_search and dists[i, rank] < dis + self.PRECISION:
+                    self.ball_stamp[inds[i, rank]] = self.ball_gen
+                    self.ball_dist[inds[i, rank]] = dists[i, rank]
+                    rank += 1
 
             elif dists[i, r] > dis + self.PRECISION:
                 return 1
 
             orank = 0
             inter = 0
-            unreachable = 1
+            closer_to_j = 0
+            closer_to_i = 0
+
             while orank < self.max_neighbors_search and dists[j, orank] < dis + self.PRECISION:
                 _i = inds[j, orank]
-                unreachable -= _i==i # guarantee that orank!=inter
-                # subtracting everything except the border of the ball
-                inter += self.ball_stamp[_i] == self.ball_gen and dists[j, orank] + self.PRECISION < dis
+                if self.ball_stamp[_i] == self.ball_gen:
+                    # Shared neighbor: stays with i unless strictly closer to j.
+                    if dists[j, orank] + self.PRECISION < self.ball_dist[_i]:
+                        closer_to_j += 1
+                    else:
+                        closer_to_i += 1
                 orank += 1
+            assert (orank > closer_to_j)
 
             v = max(dists[i, orank - 1] + self.PRECISION,
-                 dis * rank  / (orank + unreachable - inter))
+                 dis * (rank - closer_to_j)  / (orank - closer_to_i))
 
             assert(v!=0)
             assert(v+2.*self.PRECISION>dis)
 
             if self.logger_debug:
                 self.logger.debug('ids %s-%s closest %s (%s)', i, j, v, dis)
-                self.logger.debug('  r %s %s (%s) = %s, dR %s',
-                    rank+1, orank+1, inter, dis * rank / (orank + unreachable - inter), dists[i, orank-1])
+                self.logger.debug('  r %s moved %s %s (-%s) = %s, dR %s',
+                    rank+1, closer_to_j, orank+1, closer_to_i, dis * (rank - closer_to_j)  / (orank - closer_to_i), dists[i, orank-1])
 
             if has_equidistance_reruns==0:
                 rel.endpoint = j
