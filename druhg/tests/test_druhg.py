@@ -25,7 +25,7 @@ blobs, _ = datasets.make_blobs(n_samples=50, centers=[(-0.75, 2.25), (1.0, 2.0)]
 
 _plot_graph = 1
 _test_extra_visualisation = 1
-_not_fail_all = True
+_not_fail_all = False
 
 def test_Buffer(filename=None):
     print(Buffer.__members__)
@@ -51,6 +51,28 @@ def test_equilateral_triangle(filename=None):
     dr = DRUHG(algorithm='slow', max_ranking=200, limitL=1, limitH=1000, verbose=False, do_edges=True)
     dr.fit(XX)
     print('standard', XX)
+
+    edges = dr.values_
+    print ('edges %s %s', edges[0], edges[1] )
+    assert (edges[1]/edges[0] <= 1.+1./10.)
+
+    XX = [[0., 0.], [0,2.], [np.sqrt(3)-0.00001, 1]]
+
+    XX = np.array(XX)
+    dr = DRUHG(algorithm='slow', max_ranking=200, limitL=1, limitH=1000, verbose=False, do_edges=True)
+    dr.fit(XX)
+    print('equilateral inner', XX)
+
+    edges = dr.values_
+    print ('edges %s %s', edges[0], edges[1] )
+    assert (edges[1]/edges[0] <= 1.+1./10.)
+
+    XX = [[0., 0.], [0,2.], [np.sqrt(3)-0.00001, 1-0.00001]]
+
+    XX = np.array(XX)
+    dr = DRUHG(algorithm='slow', max_ranking=200, limitL=1, limitH=1000, verbose=False, do_edges=True)
+    dr.fit(XX)
+    print('equilateral inner shift', XX)
 
     edges = dr.values_
     print ('edges %s %s', edges[0], edges[1] )
