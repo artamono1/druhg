@@ -18,7 +18,7 @@ set_mst_value(1)  # subjectally+ball
 # set_mst_value(4)  # reciprocity+parent
 # set_mst_value(5)  # closest_2+ball
 # set_mst_value(6)  # closest_3+ball
-set_mst_value(6)
+set_mst_value(7)
 
 import matplotlib
 matplotlib.use('Qt5Agg')
