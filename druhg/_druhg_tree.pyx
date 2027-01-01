@@ -34,14 +34,14 @@ cdef np.double_t INF = sys.float_info.max
 
 # 1 subjectally+ball, 2 subjectally+parent, 3 reciprocity+ball,
 # 4 reciprocity+parent, 5 subjectally_closest_2+ball,
-# 6 subjectally_closest_3+ball
+# 6 subjectally_closest_3+ball, 7 subjectally_closest_best+ball
 cdef int _mst_value = 1
 
 def set_mst_value(value):
     global _mst_value
     value = int(value)
-    if value < 1 or value > 6:
-        raise ValueError('mst_value must be 1, 2, 3, 4, 5, or 6')
+    if value < 1 or value > 7:
+        raise ValueError('mst_value must be 1, 2, 3, 4, 5, 6, or 7')
     _mst_value = value
 
 def get_mst_value():
@@ -107,6 +107,7 @@ cdef class UniversalReciprocity (object):
         bint old_reciprocity
         bint closest_2
         bint closest_3
+        bint closest_best
 
         UnionFind cluster_uf
         UnionFind bulk_uf
@@ -121,6 +122,8 @@ cdef class UniversalReciprocity (object):
         np.ndarray ball_stamp_arr
         np.uint32_t[::1] ball_stamp
         np.uint32_t ball_gen
+        np.ndarray ball_dist_arr
+        np.double_t[:] ball_dist
 
         np.intp_t result_edges
         np.ndarray result_values_arr
@@ -168,6 +171,7 @@ cdef class UniversalReciprocity (object):
         self.old_reciprocity = self.mst_value == 3 or self.mst_value == 4
         self.closest_2 = self.mst_value == 5
         self.closest_3 = self.mst_value == 6
+        self.closest_best = self.mst_value == 7
 
         if algorithm == 0 or algorithm == 1:
             self.dist_tree = tree
@@ -189,6 +193,8 @@ cdef class UniversalReciprocity (object):
         self.ball_stamp_arr = np.zeros(self.num_points, dtype=np.uint32)
         self.ball_stamp = self.ball_stamp_arr
         self.ball_gen = 0
+        self.ball_dist_arr = np.zeros(self.num_points, dtype=np.double)
+        self.ball_dist = self.ball_dist_arr
 
         self.max_neighbors_search = max_neighbors_search
 
@@ -390,6 +396,8 @@ cdef class UniversalReciprocity (object):
     cdef bint _score_point(self, np.intp_t i, np.intp_t parent,
                            np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
                            Relation* rel):
+        if self.closest_best:
+            return self._subjectally_closest_best(i, parent, inds, dists, rel)
         if self.closest_3:
             return self._subjectally_closest_3(i, parent, inds, dists, rel)
         if self.closest_2:
@@ -397,6 +405,105 @@ cdef class UniversalReciprocity (object):
         if self.old_reciprocity:
             return self._evaluate_reciprocity(i, parent, inds, dists, rel)
         return self._subjectally_closest(i, parent, inds, dists, rel)
+
+    cdef bint _subjectally_closest_best(self, np.intp_t i, np.intp_t parent,
+                                    np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
+                                    Relation* rel):
+        cdef:
+            int rank, orank, r, inter, start, closer_to_j, closer_to_i
+            int has_equidistance_reruns
+            np.intp_t j, _i, _j
+
+            np.double_t v, dis
+        rel.reciprocity = INF
+
+        self.ball_gen += 1
+        if self.ball_gen == 0:
+            # uint32 wrap: generation 0 collides with the zeroed array, so reset.
+            self.ball_stamp_arr.fill(0)
+            self.ball_gen = 1
+        self.ball_stamp[i] = self.ball_gen
+        self.ball_dist[i] = 0.
+
+        # cluster_scan_from is the first neighbor that was outside the cluster last
+        # time. Earlier neighbors are still inside; stamp them so the shared
+        # count matches a walk from 0, then resume parent checks there.
+        start = <int>self.cluster_scan_from[i]
+        for r in range(start):
+            j = inds[i, r]
+            self.ball_stamp[j] = self.ball_gen
+            self.ball_dist[j] = dists[i, r]
+
+        has_equidistance_reruns = 0
+        dis = 0
+        for r in range(start, <int>self.max_neighbors_search):
+            # Plateau is [first eligible, rank). A streak that reaches the end
+            # of the neighbor list never hits this and returns below.
+
+            j = inds[i, r]
+            self.ball_stamp[j] = self.ball_gen
+            self.ball_dist[j] = dists[i, r]
+            if self.cluster_uf.is_same_parent(parent, j):
+                continue
+
+            if has_equidistance_reruns == 0:
+                dis = dists[i, r]
+                assert(dis > self.PRECISION)
+
+                self.cluster_scan_from[i] = r
+                has_equidistance_reruns = r + 1 < self.max_neighbors_search and dists[i, r+1] < dis + self.PRECISION
+
+                rank = r + 1
+                while rank < <int>self.max_neighbors_search and dists[i, rank] < dis + self.PRECISION:
+                    _j = inds[i, rank]
+                    self.ball_stamp[_j] = self.ball_gen
+                    self.ball_dist[_j] = dists[i, rank]
+                    rank += 1
+
+            elif dists[i, r] > dis + self.PRECISION:
+                return 1
+
+            orank = 0
+            closer_to_j = 0
+            closer_to_i = 0
+            while orank < self.max_neighbors_search and dists[j, orank] < dis + self.PRECISION:
+                _i = inds[j, orank]
+                if self.ball_stamp[_i] == self.ball_gen:
+                    # Shared neighbor: stays with i unless strictly closer to j.
+                    if dists[j, orank] + self.PRECISION < self.ball_dist[_i]:
+                        closer_to_j += 1
+                    else:
+                        closer_to_i += 1
+                orank += 1
+
+            assert (rank - closer_to_j > 0)
+            assert (1 + orank - closer_to_i > 0)
+
+            v = max(dists[i, orank - 1] + self.PRECISION,
+                 dis * (rank - closer_to_j)  / (1 + orank - closer_to_i))
+
+            assert(v!=0)
+            assert(v+2.*self.PRECISION>dis)
+
+            if self.logger_debug:
+                self.logger.debug('ids %s-%s closest %s (%s)', i, j, v, dis)
+                self.logger.debug('  r %s (-%s) %s (-%s) = %s, dR %s',
+                    rank+1, 1+closer_to_j, orank+1, closer_to_i,
+                    dis * (rank - closer_to_j)  / (1 + orank - closer_to_i), dists[i, orank-1])
+
+            if has_equidistance_reruns==0:
+                rel.endpoint = j
+                rel.max_rank = orank
+                rel.reciprocity = v
+                return 1
+
+            if v < rel.reciprocity:
+                rel.endpoint = j
+                rel.max_rank = orank
+                rel.reciprocity = v
+
+        return dis!=0
+
 
     cdef bint _subjectally_closest(self, np.intp_t i, np.intp_t parent,
                                     np.intp_t[:, ::1] inds, np.double_t[:, ::1] dists,
